@@ -1,0 +1,16 @@
+[Unit]
+Description=xomxorp — standalone Community Scripts updater and Homarr v2 integration
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/xomxorp serve --config /etc/xomxorp/config.toml
+Restart=on-failure
+RestartSec=5
+StateDirectory=xomxorp
+ConfigurationDirectory=xomxorp
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

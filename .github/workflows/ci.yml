@@ -1,0 +1,219 @@
+name: CI
+
+# Один workflow на всё: проверка веток-предложений, сборка статических бинарей
+# для Linux (x86_64 и aarch64) и публикация релиза на GitHub.
+#
+# Push в `main` выпускает версию сам: поднимает patch, собирает tar.gz с
+# бинарём и systemd-юнитом и публикует релиз с тегом. Правки одной документации
+# ничего не запускают; не запускать прогон вручную можно строкой `[skip ci]` в
+# сообщении коммита. `minor`, `major` и `none` — Actions → CI → Run workflow.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "LICENSE", ".github/ISSUE_TEMPLATE/**"]
+  pull_request:
+    paths-ignore: ["**.md", "LICENSE"]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Как повысить версию перед выпуском.
+        required: true
+        default: patch
+        type: choice
+        options: [patch, minor, major, none]
+
+# По умолчанию токену дано только чтение; задача выпуска поднимает права себе сама.
+permissions:
+  contents: read
+
+# Ветку-предложение дописывают на ходу, и старый прогон уже никому не нужен.
+# Выпуск дорабатывает до конца, а прогоны main выстраиваются в очередь: второй
+# должен увидеть коммит выпуска от первого.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Отладочная информация в CI не нужна никому, а линковка с ней заметно дольше.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # Инкрементальная сборка раздувает кэш и бесполезна при разовом прогоне.
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # Какая версия выпускается в этом прогоне. Здесь она только считается: коммит с
+  # тегом делает `release`, когда собрано уже всё. Сорвавшаяся сборка не должна
+  # оставлять в истории тег, за которым ничего нет.
+  version:
+    name: version
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.bump.outputs.tag }}
+      sha: ${{ steps.head.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+      # Остальные задачи берут ровно этот коммит, а не вершину ветки ещё раз:
+      # между их checkout'ами она успела бы уехать.
+      - id: head
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: bump
+        run: |
+          set -e
+          tag="$(python3 scripts/release.py bump --part '${{ inputs.bump || 'patch' }}' --dry-run | sed -n 's/.*-> \(v[0-9][0-9.]*\)$/\1/p')"
+          test -n "$tag"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "Тег $tag уже существует — выберите другую часть версии для повышения." >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  # Форматирование, линтер, тесты и проверка вспомогательных скриптов.
+  check:
+    name: check
+    needs: version
+    if: ${{ !cancelled() && needs.version.result != 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Scripts
+        run: sh -n install.sh && python3 -m py_compile scripts/release.py
+
+  # Статические релизные бинари (musl) на нативных раннерах x86_64 и ARM64.
+  build:
+    name: build (${{ matrix.arch }})
+    needs: [version, check]
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.version.outputs.tag != '' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            target_env: x86_64_unknown_linux_musl
+            target_upper: X86_64_UNKNOWN_LINUX_MUSL
+            cc: musl-gcc
+            packages: musl-tools
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            target_env: aarch64_unknown_linux_musl
+            target_upper: AARCH64_UNKNOWN_LINUX_MUSL
+            cc: clang
+            packages: musl-tools clang
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      # Поднимаем версию до компиляции, чтобы `xomxorp --version` показывал точный номер релиза.
+      - name: Bump version
+        run: |
+          set -e
+          got="$(python3 scripts/release.py bump --part '${{ inputs.bump || 'patch' }}' | sed -n 's/.*-> \(v[0-9][0-9.]*\)$/\1/p')"
+          test "$got" = "$TAG"
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.packages }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build static binary
+        run: |
+          set -e
+          export "CC_${{ matrix.target_env }}=${{ matrix.cc }}"
+          export "CARGO_TARGET_${{ matrix.target_upper }}_LINKER=musl-gcc"
+          cargo build --release --locked --target "${{ matrix.target }}"
+      - name: Verify binary
+        run: |
+          set -e
+          bin="target/${{ matrix.target }}/release/xomxorp"
+          "$bin" --version
+          file "$bin"
+      - name: Package archive
+        run: |
+          set -e
+          pkg="xomxorp-linux-${{ matrix.arch }}"
+          mkdir -p "dist/stage/$pkg/deploy"
+          cp "target/${{ matrix.target }}/release/xomxorp" "dist/stage/$pkg/xomxorp"
+          cp deploy/xomxorp.service "dist/stage/$pkg/deploy/"
+          cp LICENSE README.md README.ru.md "dist/stage/$pkg/"
+          tar -C "dist/stage/$pkg" -czf "dist/${pkg}.tar.gz" .
+          rm -rf dist/stage
+          (cd dist && sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xomxorp-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # Пакеты собраны — закрепляем версию в истории и публикуем GitHub Release.
+  release:
+    name: release
+    needs: [version, build]
+    if: needs.version.outputs.tag != '' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: xomxorp-*
+          path: dist
+          merge-multiple: true
+      # Push токеном GitHub Actions не запускает workflow заново — выпуск не зациклится.
+      - name: Commit version and tag
+        run: |
+          set -e
+          got="$(python3 scripts/release.py bump --part '${{ inputs.bump || 'patch' }}' | sed -n 's/.*-> \(v[0-9][0-9.]*\)$/\1/p')"
+          test "$got" = "$TAG"
+          if ! git diff --quiet Cargo.toml Cargo.lock; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add Cargo.toml Cargo.lock
+            git commit -m "chore(release): $TAG"
+          fi
+          git tag --annotate "$TAG" --message "Release $TAG"
+          git push origin "HEAD:${{ github.ref_name }}" "$TAG"
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.TAG }}
+          draft: false
+          make_latest: true
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256

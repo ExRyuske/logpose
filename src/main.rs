@@ -1,0 +1,289 @@
+mod api;
+mod app;
+mod community;
+mod config;
+mod forge;
+mod integrations;
+mod providers;
+
+use crate::app::Engine;
+use crate::community::CommunityScripts;
+use crate::config::Config;
+use crate::forge::ForgeClient;
+use crate::integrations::homarr::{build_control_widget, build_updates_widget};
+use crate::providers::build_provider;
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+
+#[derive(Parser)]
+#[command(
+    name = "xomxorp",
+    version,
+    about = "Standalone Community Scripts updater & Homarr v2 integration"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start HTTP API server and scheduler
+    Serve {
+        #[arg(
+            short,
+            long,
+            default_value = "/etc/xomxorp/config.toml",
+            env = "XOMXORP_CONFIG"
+        )]
+        config: PathBuf,
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Discover apps (no tags required) and check for updates
+    Check {
+        #[arg(
+            short,
+            long,
+            default_value = "/etc/xomxorp/config.toml",
+            env = "XOMXORP_CONFIG"
+        )]
+        config: PathBuf,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print release changelog for a workload
+    Changelog {
+        id: String,
+        #[arg(
+            short,
+            long,
+            default_value = "/etc/xomxorp/config.toml",
+            env = "XOMXORP_CONFIG"
+        )]
+        config: PathBuf,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Update one workload or all outdated workloads
+    Update {
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(
+            short,
+            long,
+            default_value = "/etc/xomxorp/config.toml",
+            env = "XOMXORP_CONFIG"
+        )]
+        config: PathBuf,
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Export Homarr v2 Custom Widget JSON manifests
+    Homarr {
+        #[arg(long, value_enum, default_value_t = Widget::All)]
+        widget: Widget,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        no_auth: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(
+            short,
+            long,
+            default_value = "/etc/xomxorp/config.toml",
+            env = "XOMXORP_CONFIG"
+        )]
+        config: PathBuf,
+    },
+    /// Generate starter config.toml
+    #[command(alias = "init-config")]
+    Init {
+        #[arg(short, long, default_value = "/etc/xomxorp/config.toml")]
+        out: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Widget {
+    Updates,
+    Control,
+    All,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    match Cli::parse().cmd {
+        Cmd::Serve { config, provider } => {
+            let engine = init_engine(&config, provider)?;
+            let bind = engine.config.read().await.bind.clone();
+            let app = api::router(engine.clone());
+            engine.start_scheduler();
+            let listener = tokio::net::TcpListener::bind(&bind)
+                .await
+                .with_context(|| format!("failed to bind {bind}"))?;
+            tracing::info!(%bind, "xomxorp listening");
+            axum::serve(listener, app).await?;
+        }
+        Cmd::Check {
+            config,
+            provider,
+            json,
+        } => {
+            let engine = init_engine(&config, provider)?;
+            let apps = engine.check_all().await.map_err(|e| anyhow::anyhow!(e.1))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&apps)?);
+            } else {
+                println!(
+                    "{:<6} {:<18} {:<16} {:<10} {:<10} {:<18} {:<5} DETECTED",
+                    "ID", "NAME", "SLUG", "CURRENT", "LATEST", "STATUS", "AUTO"
+                );
+                for a in apps {
+                    println!(
+                        "{:<6} {:<18} {:<16} {:<10} {:<10} {:<18} {:<5} {}",
+                        a.id,
+                        a.name,
+                        a.slug,
+                        a.current_version.as_deref().unwrap_or("—"),
+                        a.latest_version.as_deref().unwrap_or("—"),
+                        a.status,
+                        if a.auto_update { "on" } else { "off" },
+                        a.detection
+                    );
+                }
+            }
+        }
+        Cmd::Changelog {
+            id,
+            config,
+            provider,
+            refresh,
+        } => {
+            let engine = init_engine(&config, provider)?;
+            if !engine.state.read().await.apps.contains_key(&id) {
+                let _ = engine.check_all().await.map_err(|e| anyhow::anyhow!(e.1))?;
+            }
+            let cl = engine
+                .changelog(&id, refresh)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.1))?;
+            println!(
+                "{} (#{}) {} -> {}",
+                cl.slug,
+                cl.id,
+                cl.from_version.as_deref().unwrap_or("?"),
+                cl.to_version.as_deref().unwrap_or("?")
+            );
+            if let Some(u) = cl.compare_url {
+                println!("Compare: {u}");
+            }
+            if let Some(w) = cl.warning {
+                println!("Warning: {w}");
+            }
+            println!("\n{}", cl.summary);
+        }
+        Cmd::Update {
+            id,
+            all,
+            config,
+            provider,
+        } => {
+            if id.is_none() && !all {
+                bail!("specify <id> or --all");
+            }
+            let engine = init_engine(&config, provider)?;
+            let _ = engine.check_all().await.map_err(|e| anyhow::anyhow!(e.1))?;
+            if all {
+                let ids = engine
+                    .update_all(false)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.1))?;
+                println!("Updated {} app(s): {:?}", ids.len(), ids);
+            } else {
+                let app = engine
+                    .update_one(&id.unwrap())
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.1))?;
+                println!("{} ({}): {}", app.name, app.id, app.status);
+                if let Some(log) = app.last_log {
+                    print!("{log}");
+                }
+            }
+        }
+        Cmd::Homarr {
+            widget,
+            base_url,
+            no_auth,
+            out,
+            config,
+        } => {
+            let cfg = Config::load_or_default(&config)?;
+            let url = cfg.homarr_base_url(base_url.as_deref());
+            let bearer = !no_auth && cfg.auth_token().is_some();
+            let items: Vec<(&str, serde_json::Value)> = match widget {
+                Widget::Updates => vec![("updates", build_updates_widget(&url, bearer))],
+                Widget::Control => vec![("control", build_control_widget(&url, bearer))],
+                Widget::All => vec![
+                    ("updates", build_updates_widget(&url, bearer)),
+                    ("control", build_control_widget(&url, bearer)),
+                ],
+            };
+            if let Some(dir) = out {
+                std::fs::create_dir_all(&dir)?;
+                for (name, val) in items {
+                    let p = dir.join(format!("xomxorp-{name}.json"));
+                    std::fs::write(&p, serde_json::to_string_pretty(&val)?)?;
+                    println!("Wrote {}", p.display());
+                }
+            } else if items.len() == 1 {
+                println!("{}", serde_json::to_string_pretty(&items[0].1)?);
+            } else {
+                let map: serde_json::Map<String, serde_json::Value> =
+                    items.into_iter().map(|(k, v)| (k.into(), v)).collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::Value::Object(map))?
+                );
+            }
+        }
+        Cmd::Init { out, force } => {
+            if out.exists() && !force {
+                bail!("{} already exists (use --force)", out.display());
+            }
+            let tok = format!("xmx_{}", Uuid::new_v4().simple());
+            config::write_atomic(&out, Config::example_toml(&tok).as_bytes())?;
+            println!("Wrote {}\nauth_token = {tok}", out.display());
+        }
+    }
+    Ok(())
+}
+
+fn init_engine(config_path: &Path, provider_override: Option<String>) -> Result<Arc<Engine>> {
+    let mut cfg = Config::load_or_default(config_path)?;
+    if let Some(kind) = provider_override {
+        cfg.provider = kind;
+    }
+    let provider = build_provider(&cfg.provider)?;
+    let forge = ForgeClient::new(cfg.github_token(), cfg.gitlab_token())?;
+    let community = CommunityScripts::new(cfg.community_scripts_url.clone(), forge);
+    Engine::new(config_path.to_path_buf(), cfg, provider, community)
+}
