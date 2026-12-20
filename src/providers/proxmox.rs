@@ -1,7 +1,9 @@
-use crate::providers::{ExecOutput, RuntimeProvider, Workload};
+use crate::providers::{ChunkCallback, ExecOutput, RuntimeProvider, Workload};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -61,7 +63,7 @@ impl RuntimeProvider for ProxmoxProvider {
             return Ok(None);
         }
 
-        let tmp = std::env::temp_dir().join(format!("xomxorp-{id}-{}", Uuid::new_v4()));
+        let tmp = std::env::temp_dir().join(format!("logpose-{id}-{}", Uuid::new_v4()));
         let tmp_str = tmp.to_string_lossy().to_string();
         let res = self.pct(&["pull", id, path, &tmp_str], 20).await;
         let content = match res {
@@ -109,6 +111,79 @@ impl RuntimeProvider for ProxmoxProvider {
             )
         };
         Ok(ExecOutput { code, output })
+    }
+
+    async fn exec_streaming(
+        &self,
+        id: &str,
+        cmd: &str,
+        on_chunk: ChunkCallback,
+    ) -> Result<ExecOutput> {
+        let wrapper =
+            "if command -v bash >/dev/null 2>&1; then exec bash -c \"$1\"; else exec sh -c \"$1\"; fi";
+        let mut child = Command::new("pct")
+            .args(["exec", id, "--", "sh", "-c", wrapper, "_", cmd])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("failed to spawn pct exec")?;
+
+        let mut stdout = child.stdout.take().context("missing stdout pipe")?;
+        let mut stderr = child.stderr.take().context("missing stderr pipe")?;
+
+        let cb_out = on_chunk.clone();
+        let out_task = tokio::spawn(async move {
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = stdout.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+                cb_out(&String::from_utf8_lossy(&buf[..n]));
+            }
+            acc
+        });
+
+        let cb_err = on_chunk;
+        let err_task = tokio::spawn(async move {
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = stderr.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+                cb_err(&String::from_utf8_lossy(&buf[..n]));
+            }
+            acc
+        });
+
+        let status = tokio::time::timeout(Duration::from_secs(900), child.wait())
+            .await
+            .context("pct exec timed out after 900s")?
+            .context("failed waiting for pct exec")?;
+
+        let out_bytes = out_task.await.unwrap_or_default();
+        let err_bytes = err_task.await.unwrap_or_default();
+        let stdout_str = String::from_utf8_lossy(&out_bytes).to_string();
+        let stderr_str = String::from_utf8_lossy(&err_bytes).to_string();
+        let output = if stderr_str.trim().is_empty() {
+            stdout_str
+        } else if stdout_str.trim().is_empty() {
+            stderr_str
+        } else {
+            format!(
+                "{}\n--- stderr ---\n{}",
+                stdout_str.trim_end(),
+                stderr_str.trim_end()
+            )
+        };
+        Ok(ExecOutput {
+            code: status.code(),
+            output,
+        })
     }
 }
 

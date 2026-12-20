@@ -127,7 +127,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.version.outputs.sha }}
-      # Поднимаем версию до компиляции, чтобы `xomxorp --version` показывал точный номер релиза.
+      # Поднимаем версию до компиляции, чтобы `logpose --version` показывал точный номер релиза.
       - name: Bump version
         run: |
           set -e
@@ -152,23 +152,23 @@ jobs:
       - name: Verify binary
         run: |
           set -e
-          bin="target/${{ matrix.target }}/release/xomxorp"
+          bin="target/${{ matrix.target }}/release/logpose"
           "$bin" --version
           file "$bin"
       - name: Package archive
         run: |
           set -e
-          pkg="xomxorp-linux-${{ matrix.arch }}"
+          pkg="logpose-linux-${{ matrix.arch }}"
           mkdir -p "dist/stage/$pkg/deploy"
-          cp "target/${{ matrix.target }}/release/xomxorp" "dist/stage/$pkg/xomxorp"
-          cp deploy/xomxorp.service "dist/stage/$pkg/deploy/"
+          cp "target/${{ matrix.target }}/release/logpose" "dist/stage/$pkg/logpose"
+          cp deploy/logpose.service "dist/stage/$pkg/deploy/"
           cp LICENSE README.md README.ru.md "dist/stage/$pkg/"
           tar -C "dist/stage/$pkg" -czf "dist/${pkg}.tar.gz" .
           rm -rf dist/stage
           (cd dist && sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
       - uses: actions/upload-artifact@v7
         with:
-          name: xomxorp-${{ matrix.arch }}
+          name: logpose-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
           retention-days: 1
@@ -191,7 +191,7 @@ jobs:
           ref: ${{ needs.version.outputs.sha }}
       - uses: actions/download-artifact@v8
         with:
-          pattern: xomxorp-*
+          pattern: logpose-*
           path: dist
           merge-multiple: true
       # Push токеном GitHub Actions не запускает workflow заново — выпуск не зациклится.

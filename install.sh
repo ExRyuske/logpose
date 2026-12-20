@@ -1,17 +1,17 @@
 #!/bin/sh
-# Install, update, or uninstall xomxorp from GitHub Releases:
-#   curl -fsSL https://raw.githubusercontent.com/ExRyuske/xomxorp/main/install.sh | sh
+# Install, update, or uninstall logpose from GitHub Releases:
+#   wget -qO- https://raw.githubusercontent.com/ExRyuske/logpose/main/install.sh | sh
 set -eu
 
-REPO="${XOMXORP_REPO:-ExRyuske/xomxorp}"
+REPO="${LOGPOSE_REPO:-ExRyuske/logpose}"
 ACTION="install"
 START=1
 
-BIN="/usr/local/bin/xomxorp"
-CFG_DIR="/etc/xomxorp"
+BIN="/usr/local/bin/logpose"
+CFG_DIR="/etc/logpose"
 CFG="${CFG_DIR}/config.toml"
-STATE_DIR="/var/lib/xomxorp"
-SVC="xomxorp.service"
+STATE_DIR="/var/lib/logpose"
+SVC="logpose.service"
 SVC_PATH="/etc/systemd/system/${SVC}"
 
 while [ "$#" -gt 0 ]; do
@@ -20,7 +20,7 @@ while [ "$#" -gt 0 ]; do
         --uninstall) ACTION="uninstall"; shift ;;
         -h|--help)
             echo "Usage: install.sh [--no-start] [--uninstall]"
-            echo "Env: XOMXORP_REPO (default: ExRyuske/xomxorp)"
+            echo "Env: LOGPOSE_REPO (default: ExRyuske/logpose)"
             exit 0 ;;
         *) echo "Unknown arg: $1" >&2; exit 1 ;;
     esac
@@ -32,7 +32,7 @@ if [ "$ACTION" = "uninstall" ]; then
     command -v systemctl >/dev/null 2>&1 && systemctl disable --now "$SVC" 2>/dev/null || true
     rm -f "$SVC_PATH" "$BIN" "${BIN}.new"
     command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload 2>/dev/null || true
-    echo "Removed xomxorp (kept ${CFG_DIR} and ${STATE_DIR})."
+    echo "Removed logpose (kept ${CFG_DIR} and ${STATE_DIR})."
     exit 0
 fi
 
@@ -44,8 +44,7 @@ case "$(uname -m)" in
 esac
 
 fetch() {
-    if command -v curl >/dev/null 2>&1; then curl -fsSL "$@"; else
-        # Convert minimal curl-style args for wget fallback
+    if command -v wget >/dev/null 2>&1; then
         url="" out="" hdr=""
         while [ "$#" -gt 0 ]; do
             case "$1" in
@@ -57,6 +56,11 @@ fetch() {
         if [ -n "$out" ] && [ -n "$hdr" ]; then wget -qO "$out" --header="$hdr" "$url"
         elif [ -n "$out" ]; then wget -qO "$out" "$url"
         else wget -qO- "$url"; fi
+    elif command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$@"
+    else
+        echo "Neither wget nor curl is installed." >&2
+        exit 1
     fi
 }
 
@@ -97,7 +101,7 @@ dl_asset() {
 
 API="https://api.github.com/repos/${REPO}/releases/latest"
 
-ASSET="xomxorp-linux-${ARCH}.tar.gz"
+ASSET="logpose-linux-${ARCH}.tar.gz"
 JSON="$(fetch "$API")"
 URLS="$(printf '%s' "$JSON" | extract_urls "$ASSET")"
 API_URL="$(printf '%s' "$URLS" | cut -f1)"
@@ -117,7 +121,7 @@ fi
 
 mkdir -p "${TMP}/s"
 tar -xzf "${TMP}/${ASSET}" -C "${TMP}/s"
-install -m 0755 "${TMP}/s/xomxorp" "${BIN}.new"
+install -m 0755 "${TMP}/s/logpose" "${BIN}.new"
 mv -f "${BIN}.new" "$BIN"
 
 mkdir -p "$CFG_DIR" "$STATE_DIR"
@@ -128,7 +132,7 @@ if [ -f "${TMP}/s/deploy/${SVC}" ]; then
 else
     cat > "$SVC_PATH" <<EOF
 [Unit]
-Description=xomxorp
+Description=logpose
 After=network-online.target
 Wants=network-online.target
 [Service]

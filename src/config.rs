@@ -31,10 +31,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             bind: "0.0.0.0:8080".into(),
-            public_url: "http://xomxorp.local:8080".into(),
+            public_url: "http://logpose.local:8080".into(),
             auth_token: None,
             provider: "proxmox".into(),
-            state_file: PathBuf::from("/var/lib/xomxorp/state.json"),
+            state_file: PathBuf::from("/var/lib/logpose/state.json"),
             auto_update: false,
             check_interval_minutes: 60,
             github_token: None,
@@ -100,10 +100,10 @@ impl Config {
     pub fn example_toml(token: &str) -> String {
         format!(
             r#"bind = "0.0.0.0:8080"
-public_url = "http://xomxorp.local:8080"
+public_url = "http://logpose.local:8080"
 auth_token = "{token}"
 provider = "proxmox" # "proxmox" or "mock"
-state_file = "/var/lib/xomxorp/state.json"
+state_file = "/var/lib/logpose/state.json"
 auto_update = false
 check_interval_minutes = 60
 community_scripts_url = "{DEFAULT_COMMUNITY_SCRIPTS_URL}"

@@ -8,7 +8,7 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,6 +77,7 @@ pub struct Engine {
     pub state: RwLock<State>,
     updating: Mutex<HashSet<String>>,
     checking: AtomicBool,
+    live_logs: Arc<std::sync::RwLock<HashMap<String, String>>>,
 }
 
 impl Engine {
@@ -95,6 +96,7 @@ impl Engine {
             state: RwLock::new(state),
             updating: Mutex::new(HashSet::new()),
             checking: AtomicBool::new(false),
+            live_logs: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }))
     }
 
@@ -233,11 +235,29 @@ impl Engine {
                 "app '{id}' is already updating"
             )));
         }
+        let start_msg = format!(
+            "[{}] Starting update for {}...\n",
+            Utc::now().to_rfc3339(),
+            app.name
+        );
+        self.live_logs
+            .write()
+            .unwrap()
+            .insert(id.to_string(), start_msg.clone());
         if let Some(a) = self.state.write().await.apps.get_mut(id) {
             a.updating = true;
+            a.last_log = Some(start_msg);
         }
 
-        let outcome = self.community.update(self.provider.as_ref(), &app).await;
+        let live_ref = self.live_logs.clone();
+        let id_key = id.to_string();
+        let on_log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text| {
+            live_ref.write().unwrap().insert(id_key.clone(), text);
+        });
+        let outcome = self
+            .community
+            .update(self.provider.as_ref(), &app, on_log)
+            .await;
 
         let wl_opt = self
             .provider
@@ -291,8 +311,37 @@ impl Engine {
                 Err(ApiError::internal(err))
             }
         };
+        self.live_logs.write().unwrap().remove(id);
         self.updating.lock().await.remove(id);
         updated
+    }
+
+    pub async fn app_log(&self, id: &str) -> Result<serde_json::Value, ApiError> {
+        let app = self
+            .state
+            .read()
+            .await
+            .apps
+            .get(id)
+            .cloned()
+            .ok_or_else(|| ApiError::not_found(format!("app '{id}' not found")))?;
+        let log = if app.updating {
+            self.live_logs
+                .read()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .or(app.last_log)
+                .unwrap_or_default()
+        } else {
+            app.last_log.unwrap_or_default()
+        };
+        Ok(json!({
+            "id": app.id,
+            "updating": app.updating,
+            "status": app.status,
+            "log": log,
+        }))
     }
 
     pub fn spawn_update_one(self: &Arc<Self>, id: String) -> Result<(), ApiError> {

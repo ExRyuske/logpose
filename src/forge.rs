@@ -31,6 +31,8 @@ pub struct ChangelogEntry {
     pub published_at: Option<DateTime<Utc>>,
     pub url: String,
     pub notes: String,
+    #[serde(default)]
+    pub lines: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,11 +100,11 @@ impl ForgeClient {
         ep: ForgeEndpoints,
     ) -> Result<Self> {
         let http = Client::builder()
-            .user_agent("xomxorp")
+            .user_agent("logpose")
             .timeout(Duration::from_secs(15))
             .build()?;
         let no_redirect = Client::builder()
-            .user_agent("xomxorp")
+            .user_agent("logpose")
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?;
@@ -248,16 +250,25 @@ impl ForgeClient {
             slice_releases(&releases, from_ver, to_ver, spec.tag_prefix.as_deref());
         let entries: Vec<ChangelogEntry> = selected
             .into_iter()
-            .map(|r| ChangelogEntry {
-                tag: r.tag.clone(),
-                title: if r.name.trim().is_empty() {
-                    r.tag.clone()
+            .map(|r| {
+                let lines = extract_changelog_lines(&r.body);
+                let notes = if lines.is_empty() {
+                    String::new()
                 } else {
-                    r.name.trim().into()
-                },
-                published_at: r.published_at,
-                url: r.url.clone(),
-                notes: truncate(&clean_markdown(&r.body), 2500),
+                    truncate(&lines.join("\n"), 2500)
+                };
+                ChangelogEntry {
+                    tag: r.tag.clone(),
+                    title: if r.name.trim().is_empty() {
+                        r.tag.clone()
+                    } else {
+                        r.name.trim().into()
+                    },
+                    published_at: r.published_at,
+                    url: r.url.clone(),
+                    notes,
+                    lines,
+                }
             })
             .collect();
 
@@ -309,14 +320,27 @@ impl ForgeClient {
     }
 
     async fn github_latest_release(&self, spec: &ForgeRef) -> Result<LatestInfo> {
-        if let Some(tok) = &self.github_token {
+        let has_prefix = spec.tag_prefix.as_deref().is_some_and(|p| !p.is_empty());
+
+        if has_prefix {
+            let prefix = spec.tag_prefix.as_deref().unwrap();
+            if let Ok(list) = self.fetch_github_releases(spec).await {
+                if let Some(rel) = list.into_iter().find(|r| r.tag.starts_with(prefix)) {
+                    return Ok(LatestInfo {
+                        version: normalize_version(&rel.tag, spec.tag_prefix.as_deref()),
+                        tag: rel.tag,
+                        url: rel.url,
+                    });
+                }
+            }
+        } else if let Some(tok) = &self.github_token {
             let url = format!("{}/repos/{}/releases/latest", self.ep.github_api, spec.repo);
             let resp = self
                 .http
                 .get(&url)
                 .header(ACCEPT, "application/vnd.github+json")
                 .header(AUTHORIZATION, format!("Bearer {tok}"))
-                .header(USER_AGENT, "xomxorp")
+                .header(USER_AGENT, "logpose")
                 .send()
                 .await?;
             if resp.status() == StatusCode::OK {
@@ -334,30 +358,50 @@ impl ForgeClient {
                 bail!("GitHub API HTTP {} for {}", resp.status(), spec.repo);
             }
         }
+
         // Redirect consumes zero GitHub API quota.
         let url = format!("{}/{}/releases/latest", self.ep.github_web, spec.repo);
-        let resp = self.no_redirect.get(&url).send().await?;
-        let loc = resp
-            .headers()
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                anyhow!(
-                    "GitHub redirect failed (HTTP {}) for {}",
-                    resp.status(),
-                    spec.repo
-                )
-            })?;
-        let tag = loc
-            .rsplit("/releases/tag/")
-            .next()
-            .filter(|t| !t.is_empty() && !t.contains('/'))
-            .ok_or_else(|| anyhow!("bad redirect location: {loc}"))?;
-        Ok(LatestInfo {
-            version: normalize_version(tag, spec.tag_prefix.as_deref()),
-            tag: tag.into(),
-            url: self.release_url(spec, tag),
-        })
+        if let Ok(resp) = self.no_redirect.get(&url).send().await {
+            if let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) {
+                if let Some((_, raw_tag)) = loc.split_once("/releases/tag/") {
+                    let tag = percent_decode(raw_tag.split(['?', '#']).next().unwrap_or(raw_tag));
+                    if !tag.is_empty()
+                        && spec
+                            .tag_prefix
+                            .as_deref()
+                            .is_none_or(|p| tag.starts_with(p))
+                    {
+                        let url = self.release_url(spec, &tag);
+                        return Ok(LatestInfo {
+                            version: normalize_version(&tag, spec.tag_prefix.as_deref()),
+                            tag,
+                            url,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Fallback for repos that only have tags, prereleases, or prefixed releases.
+        if let Ok(list) = self.fetch_github_releases(spec).await {
+            if let Some(rel) = list.into_iter().find(|r| {
+                spec.tag_prefix
+                    .as_deref()
+                    .is_none_or(|p| r.tag.starts_with(p))
+            }) {
+                return Ok(LatestInfo {
+                    version: normalize_version(&rel.tag, spec.tag_prefix.as_deref()),
+                    tag: rel.tag,
+                    url: rel.url,
+                });
+            }
+        }
+        let tags_url = format!(
+            "{}/repos/{}/tags?per_page=20",
+            self.ep.github_api, spec.repo
+        );
+        self.pick_tag(spec, &tags_url, self.github_token.as_deref(), false)
+            .await
     }
 
     async fn pick_tag(
@@ -522,7 +566,8 @@ struct TagObj {
 
 pub fn normalize_version(raw: &str, prefix: Option<&str>) -> String {
     let mut s = raw.trim();
-    if let Some(p) = prefix.filter(|p| !p.is_empty()) {
+    // Only strip non-numeric prefixes (e.g. "app-", "release-"), never major-version filters like "v4.".
+    if let Some(p) = prefix.filter(|p| !p.is_empty() && p.chars().all(|c| !c.is_ascii_digit())) {
         s = s.strip_prefix(p).unwrap_or(s);
     }
     s.strip_prefix('v')
@@ -581,16 +626,78 @@ fn slice_releases<'a>(
     (releases[start..end].iter().collect(), None, to_tag)
 }
 
-fn clean_markdown(md: &str) -> String {
+pub fn extract_changelog_lines(md: &str) -> Vec<String> {
+    static COMMENT: OnceLock<Regex> = OnceLock::new();
+    static IMG: OnceLock<Regex> = OnceLock::new();
     static LINK: OnceLock<Regex> = OnceLock::new();
+    static TAG: OnceLock<Regex> = OnceLock::new();
     static HEAD: OnceLock<Regex> = OnceLock::new();
+    static BULLET: OnceLock<Regex> = OnceLock::new();
+
+    let s = COMMENT
+        .get_or_init(|| Regex::new(r"(?s)<!--.*?-->").unwrap())
+        .replace_all(md, "");
+    let s = IMG
+        .get_or_init(|| Regex::new(r"!\[[^\]]*\]\([^)]+\)").unwrap())
+        .replace_all(&s, "");
     let s = LINK
         .get_or_init(|| Regex::new(r"\[([^\]]+)\]\([^)]+\)").unwrap())
-        .replace_all(md, "$1");
-    let s = HEAD
-        .get_or_init(|| Regex::new(r"(?m)^#{1,6}\s+").unwrap())
+        .replace_all(&s, "$1");
+    let s = TAG
+        .get_or_init(|| Regex::new(r"<[^>]+>").unwrap())
         .replace_all(&s, "");
-    s.replace("**", "").replace('`', "").trim().to_string()
+    let head_re = HEAD.get_or_init(|| Regex::new(r"^#{1,6}\s+").unwrap());
+    let bullet_re = BULLET.get_or_init(|| Regex::new(r"^[-*+]\s+").unwrap());
+
+    let mut out = Vec::new();
+    for raw in s.lines() {
+        let mut line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.to_ascii_lowercase().starts_with("full changelog:") {
+            continue;
+        }
+        let cleaned = head_re.replace(line, "");
+        let cleaned = bullet_re.replace(cleaned.trim(), "");
+        let cleaned = cleaned.replace("**", "").replace("__", "").replace('`', "");
+        line = cleaned.trim();
+        if line.is_empty() {
+            continue;
+        }
+        out.push(truncate(line, 180));
+        if out.len() >= 12 {
+            break;
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn hex(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -612,6 +719,14 @@ mod tests {
     #[test]
     fn normalizes_versions_and_slices_changelog() {
         assert_eq!(normalize_version("app-v1.2.3", Some("app-")), "1.2.3");
+        assert_eq!(
+            normalize_version("v4.0.20.3014", Some("v4.")),
+            "4.0.20.3014"
+        );
+        let lines = extract_changelog_lines(
+            "<!-- comment -->\n## Changes\n- Added **feature** ([PR #1](https://example.com))\n* Fixed <b>bug</b>\nFull Changelog: https://github.com/a/b/compare/1...2\n",
+        );
+        assert_eq!(lines, vec!["Changes", "Added feature (PR #1)", "Fixed bug"]);
         let mk = |t: &str| RawRelease {
             tag: t.into(),
             name: t.into(),

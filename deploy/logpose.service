@@ -1,0 +1,16 @@
+[Unit]
+Description=logpose — standalone Community Scripts updater and Homarr v2 integration
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/logpose serve --config /etc/logpose/config.toml
+Restart=on-failure
+RestartSec=5
+StateDirectory=logpose
+ConfigurationDirectory=logpose
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

@@ -6,7 +6,7 @@
     python3 scripts/release.py bump --part none        # оставить текущую версию
     python3 scripts/release.py bump --part patch --dry-run
 
-`bump` меняет только `version` пакета `xomxorp` в `[package]` Cargo.toml и
+`bump` меняет только `version` пакета `logpose` в `[package]` Cargo.toml и
 соответствующую запись в Cargo.lock — версии зависимостей не трогает, чтобы
 `cargo --locked` оставался честной проверкой.
 """
@@ -21,7 +21,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 MANIFEST = ROOT / 'Cargo.toml'
 LOCKFILE = ROOT / 'Cargo.lock'
-PACKAGE = 'xomxorp'
+PACKAGE = 'logpose'
 
 VERSION = re.compile(r'^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
 PACKAGE_BLOCK = re.compile(r'(?ms)(^\[package\]\n)(.*?)(?=^\[|\Z)')

@@ -20,6 +20,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/apps/update-all", post(update_all))
         .route("/apps/{id}", patch(patch_app))
         .route("/apps/{id}/changelog", get(changelog))
+        .route("/apps/{id}/log", get(app_log))
         .route("/apps/{id}/update", post(update_app))
         .route("/settings", patch(patch_settings))
         .with_state(engine.clone())
@@ -122,6 +123,13 @@ async fn changelog(
     Query(q): Query<RefreshQuery>,
 ) -> Result<Response, ApiError> {
     Ok(Json(engine.changelog(&id, q.refresh.unwrap_or(false)).await?).into_response())
+}
+
+async fn app_log(
+    State(engine): State<Arc<Engine>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    Ok(Json(engine.app_log(&id).await?).into_response())
 }
 
 #[derive(Deserialize, Default)]
@@ -291,10 +299,10 @@ mod tests {
             .oneshot(req(Method::GET, "/api/v1/apps/101/changelog", ""))
             .await
             .unwrap();
-        assert_eq!(
-            body_json(r).await["entries"][0]["tag"].as_str(),
-            Some("v2.5.0")
-        );
+        let cl = body_json(r).await;
+        assert_eq!(cl["entries"][0]["tag"].as_str(), Some("v2.5.0"));
+        assert_eq!(cl["entries"][0]["lines"][0].as_str(), Some("Notes"));
+        assert_eq!(cl["entries"][0]["lines"][1].as_str(), Some("Faster"));
 
         let r = app
             .clone()
@@ -335,19 +343,32 @@ mod tests {
             .unwrap()
             .contains("Updated successfully!"));
 
+        let r = app
+            .clone()
+            .oneshot(req(Method::GET, "/api/v1/apps/101/log", ""))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let log_body = body_json(r).await;
+        assert_eq!(log_body["updating"].as_bool(), Some(false));
+        assert!(log_body["log"]
+            .as_str()
+            .unwrap()
+            .contains("Updated successfully!"));
+
         for path in [
+            "/api/v1/integrations/homarr/widget.json",
             "/api/v1/integrations/homarr/widgets/updates.json",
-            "/api/v1/integrations/homarr/widgets/control.json",
         ] {
             let r = app
                 .clone()
                 .oneshot(req(Method::GET, path, ""))
                 .await
                 .unwrap();
-            assert_eq!(
-                body_json(r).await["$schema"].as_str(),
-                Some("homarr-custom-widget-v2")
-            );
+            assert_eq!(r.status(), StatusCode::OK);
+            let w = body_json(r).await;
+            assert_eq!(w["$schema"].as_str(), Some("homarr-custom-widget-v2"));
+            assert_eq!(w["name"].as_str(), Some("LogPose"));
         }
     }
 }

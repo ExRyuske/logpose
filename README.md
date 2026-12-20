@@ -1,45 +1,47 @@
-# Xomxorp
+# LogPose
 
 A Rust app that discovers [Community Scripts](https://community-scripts.org/) LXC workloads (even when Proxmox tags have been removed), checks and auto-updates them, displays release changelogs, and serves widgets for **Homarr v2**.
 
-[Русская версия](README.ru.md)
+[Русский](README.ru.md)
 
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ExRyuske/xomxorp/main/install.sh | sh
+wget -qO- https://raw.githubusercontent.com/ExRyuske/logpose/main/install.sh | sh
 ```
 
-On first run it creates `/etc/xomxorp/config.toml` with an `auth_token` and starts the service on `:8080`. Re-running the same command updates `xomxorp`.
+On first run it creates `/etc/logpose/config.toml` with an `auth_token` and starts the service on `:8080`. Re-running the same command updates `logpose`.
 
-- Uninstall (`/etc/xomxorp` and `/var/lib/xomxorp` are preserved):
+- Uninstall (`/etc/logpose` and `/var/lib/logpose` are preserved):
   ```sh
-  curl -fsSL https://raw.githubusercontent.com/ExRyuske/xomxorp/main/install.sh | sh -s -- --uninstall
+  wget -qO- https://raw.githubusercontent.com/ExRyuske/logpose/main/install.sh | sh -s -- --uninstall
   ```
+
+If Proxmox Firewall is enabled on the host, allow inbound TCP `8080` from your Homarr/LAN IP instead of disabling the firewall (e.g. `IN ACCEPT -source 192.168.1.0/24 -p tcp -dport 8080` in `/etc/pve/nodes/<node>/host.fw`).
 
 ## How it works
 
 - **Tag-free discovery:** `[apps.<id>]` in `config.toml` → `/usr/bin/update` inside the container (including legacy `git.community-scripts.org`) → `description` fallback.
-- **Auto-update:** `auto_update` is off by default; enable it in Homarr or in `/etc/xomxorp/config.toml`.
+- **Auto-update:** `auto_update` is off by default; enable it in Homarr or in `/etc/logpose/config.toml`.
 - **Checks and changelog:** reads `ct/<slug>.sh`; for GitHub it checks the latest version without spending API quota (via the `/releases/latest` redirect). Set `github_token` (or `GITHUB_TOKEN`) for full inline changelogs.
 - **Modular design:** `RuntimeProvider` in [src/providers/](src/providers/) (`proxmox`, `mock`) and `Integration` in [src/integrations/](src/integrations/) (`homarr`).
 
 ## Homarr v2
 
-1. Export the widgets: `xomxorp homarr --base-url http://<host>:8080 --out ./homarr-widgets`
-2. In Homarr go to **Management → Custom Widgets** and import `xomxorp-updates.json` and `xomxorp-control.json`.
-3. Set the source URL with `/api/v1` (e.g. `http://<host>:8080/api/v1` — without it widget requests return `404`) and the `auth_token` from `/etc/xomxorp/config.toml` (Bearer auth).
+1. Export the widget: `logpose homarr --base-url http://<host>:8080 --out ./logpose.json`
+2. In Homarr go to **Management → Custom Widgets** and import `logpose.json`.
+3. Set the source URL with `/api/v1` (e.g. `http://<host>:8080/api/v1` — without it widget requests return `404`) and the `auth_token` from `/etc/logpose/config.toml` (Bearer auth).
 
 ## CLI
 
 ```sh
-xomxorp init --out /etc/xomxorp/config.toml
-xomxorp serve --config /etc/xomxorp/config.toml
-xomxorp check [--provider proxmox|mock] [--json]
-xomxorp changelog <id> [--refresh]
-xomxorp update <id>
-xomxorp update --all
-xomxorp homarr [--widget updates|control|all] [--base-url URL] [--out DIR]
+logpose init --out /etc/logpose/config.toml
+logpose serve --config /etc/logpose/config.toml
+logpose check [--provider proxmox|mock] [--json]
+logpose changelog <id> [--refresh]
+logpose update <id>
+logpose update --all
+logpose homarr [--base-url URL] [--no-auth] [--out FILE]
 ```
 
 ## API (`/api/v1`)
@@ -47,9 +49,9 @@ xomxorp homarr [--widget updates|control|all] [--base-url URL] [--out DIR]
 `GET /health` is public; everything else requires `Authorization: Bearer <auth_token>` (when `auth_token` is set):
 
 - `GET /status`, `PATCH /settings`
-- `GET /apps?filter=all|updates|auto_update`, `PATCH /apps/{id}`, `GET /apps/{id}/changelog`
+- `GET /apps?filter=all|updates|auto_update`, `PATCH /apps/{id}`, `GET /apps/{id}/changelog`, `GET /apps/{id}/log`
 - `POST /apps/check`, `POST /apps/{id}/update`, `POST /apps/update-all?auto_only=true` (`202` by default, synchronous with `?wait=true`)
-- `GET /integrations/homarr/widgets/updates.json`, `GET /integrations/homarr/widgets/control.json`
+- `GET /integrations/homarr/widget.json`
 
 ## Development & License
 

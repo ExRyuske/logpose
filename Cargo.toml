@@ -1,9 +1,9 @@
 [package]
-name = "xomxorp"
+name = "logpose"
 version = "0.1.1"
 edition = "2021"
 description = "Lightweight standalone Community Scripts updater and Homarr v2 integration"
-repository = "https://github.com/ExRyuske/xomxorp"
+repository = "https://github.com/ExRyuske/logpose"
 license = "GPL-3.0-or-later"
 
 [dependencies]

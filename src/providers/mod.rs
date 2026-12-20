@@ -26,12 +26,27 @@ impl ExecOutput {
     }
 }
 
+pub type ChunkCallback = Arc<dyn for<'a> Fn(&'a str) + Send + Sync + 'static>;
+
 #[async_trait]
 pub trait RuntimeProvider: Send + Sync {
     fn name(&self) -> &'static str;
     async fn list(&self) -> Result<Vec<Workload>>;
     async fn read_file(&self, id: &str, path: &str) -> Result<Option<String>>;
     async fn exec(&self, id: &str, cmd: &str) -> Result<ExecOutput>;
+
+    async fn exec_streaming(
+        &self,
+        id: &str,
+        cmd: &str,
+        on_chunk: ChunkCallback,
+    ) -> Result<ExecOutput> {
+        let out = self.exec(id, cmd).await?;
+        if !out.output.is_empty() {
+            on_chunk(&out.output);
+        }
+        Ok(out)
+    }
 }
 
 pub fn build_provider(kind: &str) -> Result<Arc<dyn RuntimeProvider>> {
