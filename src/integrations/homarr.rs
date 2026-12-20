@@ -71,175 +71,138 @@ pub fn build_widget(base_url: &str, use_bearer: bool) -> Value {
       )}
 
       <ScrollArea flex={1} mih={0} type="auto" offsetScrollbars>
-        <Accordion
-          bind="openApp"
-          variant="contained"
-          radius="sm"
-          chevronPosition="left"
-          chevronSize={14}
-          styles={{
-            control: { padding: "4px 6px" },
-            label: { padding: 0 },
-            content: { padding: "6px 8px 8px" },
-          }}
-        >
-          {(data.apps?.apps ?? []).map((item) => (
-            <Accordion.Item key={item.id} value={item.id}>
-              <Group gap={6} wrap="nowrap" align="center" pr={6}>
-                <Accordion.Control style={{ flex: 1, minWidth: 0 }}>
-                  <Group gap={6} wrap="nowrap" justify="space-between" style={{ minWidth: 0 }}>
-                    <Group gap={6} wrap="nowrap" style={{ minWidth: 0, flex: 1 }}>
-                      <Text size="xs" fw={600} truncate="end">{item.name}</Text>
-                      <Text size="xs" c="dimmed" truncate="end" style={{ flex: 1, minWidth: 0 }}>
-                        {item.current_version && item.latest_version && item.current_version !== item.latest_version
-                          ? `${item.current_version} → ${item.latest_version}`
-                          : (item.current_version ?? item.latest_version ?? item.detail ?? item.slug)}
-                      </Text>
-                    </Group>
-                    <Badge
-                      size="xs"
-                      style={{ flexShrink: 0 }}
-                      color={item.updating ? "cyan" : item.status === "update_available" ? "orange" : item.status === "up_to_date" ? "green" : item.status === "error" ? "red" : "gray"}
-                    >
-                      {item.updating ? "updating" : item.status === "update_available" ? "update" : item.status === "up_to_date" ? "ok" : item.status}
-                    </Badge>
+        {(data.apps?.apps ?? []).map((item) => (
+          <Paper key={item.id} p="xs" radius="sm" withBorder mb="xs">
+            <Group justify="space-between" align="flex-start" gap="xs" wrap="wrap" mb={6}>
+              <Stack gap={0} style={{ minWidth: 0, flex: 1 }}>
+                <Text size="sm" fw={600} lineClamp={1}>
+                  {item.name} <Text span size="xs" c="dimmed">#{item.id}</Text>
+                </Text>
+                <Text size="xs" c="dimmed" lineClamp={1}>
+                  {item.slug} · {item.current_version || item.latest_version ? `${item.current_version ?? "—"} → ${item.latest_version ?? "—"}` : (item.detail ?? "—")}
+                </Text>
+              </Stack>
+              <Badge size="xs" color={item.updating ? "cyan" : item.status === "update_available" ? "orange" : item.status === "up_to_date" ? "green" : item.status === "error" ? "red" : "gray"}>
+                {item.updating ? "updating" : item.status}
+              </Badge>
+            </Group>
+
+            <Group justify="space-between" gap="xs" wrap="wrap" mb={6}>
+              <ToggleSwitch
+                requestId="setAuto"
+                label="Auto"
+                size="xs"
+                initialValue={Boolean(item.auto_update)}
+                enabledParams={{ id: item.id, enabled: true }}
+                disabledParams={{ id: item.id, enabled: false }}
+              />
+              <ActionButton
+                requestId="updateOne"
+                label={item.updating ? "Updating..." : "Update"}
+                size="xs"
+                color={item.status === "update_available" ? "orange" : "blue"}
+                disabled={Boolean(item.updating)}
+                params={{ id: item.id }}
+              />
+            </Group>
+
+            <Accordion
+              bind="openSection"
+              variant="separated"
+              radius="xs"
+              chevronPosition="left"
+              chevronSize={12}
+              keepMounted={false}
+              transitionDuration={0}
+              styles={{
+                control: { padding: "4px 6px" },
+                label: { padding: 0 },
+                content: { padding: "6px 8px" },
+              }}
+            >
+              <Accordion.Item value={`${item.id}:log`}>
+                <Accordion.Control>
+                  <Group gap={6} wrap="nowrap">
+                    <Text size="xs" fw={600}>{item.updating ? "Live log" : "Log"}</Text>
+                    {item.updating && <Badge size="xs" color="cyan">running</Badge>}
                   </Group>
                 </Accordion.Control>
-                <ActionButton
-                  requestId="updateOne"
-                  label={item.updating ? "..." : "Update"}
-                  size="compact-xs"
-                  color={item.status === "update_available" ? "orange" : "blue"}
-                  disabled={Boolean(item.updating)}
-                  params={{ id: item.id }}
-                />
-              </Group>
-
-              <Accordion.Panel>
-                {inputs.openApp === item.id && (
-                  <Stack gap={6}>
-                    <Group justify="space-between" gap="xs" wrap="wrap">
-                      <Text size="xs" c="dimmed">#{item.id} · {item.slug}{item.detail ? ` · ${item.detail}` : ""}</Text>
-                      <ToggleSwitch
-                        requestId="setAuto"
-                        label="Auto"
-                        size="xs"
-                        initialValue={Boolean(item.auto_update)}
-                        enabledParams={{ id: item.id, enabled: true }}
-                        disabledParams={{ id: item.id, enabled: false }}
-                      />
-                    </Group>
-
-                    <Accordion
-                      bind="openSection"
-                      variant="separated"
-                      radius="xs"
-                      chevronPosition="left"
-                      chevronSize={12}
-                      styles={{
-                        control: { padding: "4px 6px" },
-                        label: { padding: 0 },
-                        content: { padding: "6px 8px" },
-                      }}
+                <Accordion.Panel>
+                  {inputs.openSection === `${item.id}:log` && (
+                    <SubFetch
+                      requestId="appLog"
+                      trigger="auto"
+                      refreshInterval={item.updating ? 2 : 0}
+                      params={{ id: item.id }}
+                      loadingLabel="Loading log..."
                     >
-                      <Accordion.Item value={`${item.id}:log`}>
-                        <Accordion.Control>
-                          <Group gap={6} wrap="nowrap">
-                            <Text size="xs" fw={600}>{item.updating ? "Live log" : "Log"}</Text>
-                            {item.updating && <Badge size="xs" color="cyan">running</Badge>}
+                      {(lg) => (
+                        <Stack gap={4}>
+                          <Group justify="space-between" gap="xs">
+                            <Badge size="xs" color={lg.updating ? "cyan" : lg.status === "error" ? "red" : "gray"}>
+                              {lg.updating ? "running" : (lg.status ?? "log")}
+                            </Badge>
+                            <RefreshButton requestId="appLog" size="xs" variant="subtle" />
                           </Group>
-                        </Accordion.Control>
-                        <Accordion.Panel>
-                          {inputs.openSection === `${item.id}:log` && (
-                            <SubFetch
-                              requestId="appLog"
-                              trigger="auto"
-                              refreshInterval={item.updating ? 2 : 0}
-                              params={{ id: item.id }}
-                              loadingLabel="Loading log..."
-                            >
-                              {(lg) => (
-                                <Stack gap={4}>
-                                  <Group justify="space-between" gap="xs">
-                                    <Badge size="xs" color={lg.updating ? "cyan" : lg.status === "error" ? "red" : "gray"}>
-                                      {lg.updating ? "running" : (lg.status ?? "log")}
-                                    </Badge>
-                                    <RefreshButton requestId="appLog" size="xs" variant="subtle" />
-                                  </Group>
-                                  <ScrollArea.Autosize mah={180} type="auto">
-                                    <Code block>{lg.log || (lg.updating ? "Starting update..." : "No update logs yet.")}</Code>
-                                  </ScrollArea.Autosize>
-                                </Stack>
-                              )}
-                            </SubFetch>
-                          )}
-                        </Accordion.Panel>
-                      </Accordion.Item>
-
-                      {item.forge && (
-                        <Accordion.Item value={`${item.id}:changelog`}>
-                          <Accordion.Control>
-                            <Text size="xs" fw={600}>Changelog</Text>
-                          </Accordion.Control>
-                          <Accordion.Panel>
-                            {inputs.openSection === `${item.id}:changelog` && (
-                              <SubFetch
-                                requestId="changelog"
-                                trigger="auto"
-                                params={{ id: item.id }}
-                                loadingLabel="Loading changelog..."
-                              >
-                                {(cl) => (
-                                  <Stack gap={6}>
-                                    <Group justify="space-between" gap={4} wrap="wrap">
-                                      <Text size="xs" fw={600}>{cl.from_version ?? "—"} → {cl.to_version ?? "—"}</Text>
-                                      <Group gap={6} wrap="nowrap">
-                                        {cl.compare_url && <Anchor href={cl.compare_url} target="_blank" size="xs">Compare</Anchor>}
-                                        <RefreshButton requestId="changelog" size="xs" variant="subtle" />
-                                      </Group>
-                                    </Group>
-                                    {cl.warning && <Alert color="orange" p="xs"><Text size="xs">{cl.warning}</Text></Alert>}
-                                    <ScrollArea.Autosize mah={200} type="auto">
-                                      <Stack gap={6}>
-                                        {(cl.entries ?? []).length === 0 ? (
-                                          <Text size="xs" c="dimmed">{cl.summary || "No release notes."}</Text>
-                                        ) : (
-                                          (cl.entries ?? []).map((entry) => (
-                                            <Paper key={entry.tag} p="xs" radius="xs" withBorder>
-                                              <Stack gap={4}>
-                                                <Group justify="space-between" gap={4} wrap="wrap">
-                                                  <Anchor href={entry.url} target="_blank" size="xs" fw={600}>{entry.title}</Anchor>
-                                                  {entry.published_at && <Text size="xs" c="dimmed">{Date.toLocaleDateString(entry.published_at, "en-US")}</Text>}
-                                                </Group>
-                                                {(entry.lines ?? []).length === 0 ? (
-                                                  <Text size="xs" c="dimmed">(no release notes)</Text>
-                                                ) : (
-                                                  <Stack gap={2}>
-                                                    {(entry.lines ?? []).map((ln, idx) => (
-                                                      <Text key={idx} size="xs" c="dimmed">• {ln}</Text>
-                                                    ))}
-                                                  </Stack>
-                                                )}
-                                              </Stack>
-                                            </Paper>
-                                          ))
-                                        )}
-                                      </Stack>
-                                    </ScrollArea.Autosize>
-                                  </Stack>
-                                )}
-                              </SubFetch>
-                            )}
-                          </Accordion.Panel>
-                        </Accordion.Item>
+                          <ScrollArea.Autosize mah={180} type="auto">
+                            <Code block>{lg.log || (lg.updating ? "Starting update..." : "No update logs yet.")}</Code>
+                          </ScrollArea.Autosize>
+                        </Stack>
                       )}
-                    </Accordion>
-                  </Stack>
-                )}
-              </Accordion.Panel>
-            </Accordion.Item>
-          ))}
-        </Accordion>
+                    </SubFetch>
+                  )}
+                </Accordion.Panel>
+              </Accordion.Item>
+
+              {item.forge && (
+                <Accordion.Item value={`${item.id}:changelog`}>
+                  <Accordion.Control>
+                    <Text size="xs" fw={600}>Changelog</Text>
+                  </Accordion.Control>
+                  <Accordion.Panel>
+                    {inputs.openSection === `${item.id}:changelog` && (
+                      <SubFetch
+                        requestId="changelog"
+                        trigger="auto"
+                        params={{ id: item.id }}
+                        loadingLabel="Loading changelog..."
+                      >
+                        {(cl) => (
+                          <Stack gap={6}>
+                            <Group justify="space-between" gap={4} wrap="wrap">
+                              <Text size="xs" fw={600}>{cl.from_version ?? "—"} → {cl.to_version ?? "—"}</Text>
+                              <Group gap={6} wrap="nowrap">
+                                {cl.compare_url && <Anchor href={cl.compare_url} target="_blank" size="xs">Compare</Anchor>}
+                                <RefreshButton requestId="changelog" size="xs" variant="subtle" />
+                              </Group>
+                            </Group>
+                            {cl.warning && <Alert color="orange" p="xs"><Text size="xs">{cl.warning}</Text></Alert>}
+                            <ScrollArea.Autosize mah={200} type="auto">
+                              {(cl.entries ?? []).length === 0 && (
+                                <Text size="xs" c="dimmed">{cl.summary || "No release notes."}</Text>
+                              )}
+                              {(cl.entries ?? []).map((entry) => (
+                                <Paper key={entry.tag} p="xs" radius="xs" withBorder mb={6}>
+                                  <Group justify="space-between" gap={4} wrap="wrap" mb={4}>
+                                    <Anchor href={entry.url} target="_blank" size="xs" fw={600}>{entry.title}</Anchor>
+                                    {entry.published_at && <Text size="xs" c="dimmed">{Date.toLocaleDateString(entry.published_at, "en-US")}</Text>}
+                                  </Group>
+                                  <Text size="xs" c="dimmed" style={{ whiteSpace: "pre-line" }}>
+                                    {(entry.lines ?? []).length === 0 ? "(no release notes)" : "• " + entry.lines.join("\n• ")}
+                                  </Text>
+                                </Paper>
+                              ))}
+                            </ScrollArea.Autosize>
+                          </Stack>
+                        )}
+                      </SubFetch>
+                    )}
+                  </Accordion.Panel>
+                </Accordion.Item>
+              )}
+            </Accordion>
+          </Paper>
+        ))}
       </ScrollArea>
     </Stack>
   ) : (
@@ -300,6 +263,8 @@ pub fn build_widget(base_url: &str, use_bearer: bool) -> Value {
                   radius="xs"
                   chevronPosition="left"
                   chevronSize={12}
+                  keepMounted={false}
+                  transitionDuration={0}
                   styles={{
                     control: { padding: "4px 6px" },
                     label: { padding: 0 },
@@ -361,31 +326,20 @@ pub fn build_widget(base_url: &str, use_bearer: bool) -> Value {
                               </Group>
                               {cl.warning && <Alert color="orange" p="xs"><Text size="xs">{cl.warning}</Text></Alert>}
                               <ScrollArea.Autosize mah={200} type="auto">
-                                <Stack gap={6}>
-                                  {(cl.entries ?? []).length === 0 ? (
-                                    <Text size="xs" c="dimmed">{cl.summary || "No release notes."}</Text>
-                                  ) : (
-                                    (cl.entries ?? []).map((entry) => (
-                                      <Paper key={entry.tag} p="xs" radius="xs" withBorder>
-                                        <Stack gap={4}>
-                                          <Group justify="space-between" gap={4} wrap="wrap">
-                                            <Anchor href={entry.url} target="_blank" size="xs" fw={600}>{entry.title}</Anchor>
-                                            {entry.published_at && <Text size="xs" c="dimmed">{Date.toLocaleDateString(entry.published_at, "en-US")}</Text>}
-                                          </Group>
-                                          {(entry.lines ?? []).length === 0 ? (
-                                            <Text size="xs" c="dimmed">(no release notes)</Text>
-                                          ) : (
-                                            <Stack gap={2}>
-                                              {(entry.lines ?? []).map((ln, idx) => (
-                                                <Text key={idx} size="xs" c="dimmed">• {ln}</Text>
-                                              ))}
-                                            </Stack>
-                                          )}
-                                        </Stack>
-                                      </Paper>
-                                    ))
-                                  )}
-                                </Stack>
+                                {(cl.entries ?? []).length === 0 && (
+                                  <Text size="xs" c="dimmed">{cl.summary || "No release notes."}</Text>
+                                )}
+                                {(cl.entries ?? []).map((entry) => (
+                                  <Paper key={entry.tag} p="xs" radius="xs" withBorder mb={6}>
+                                    <Group justify="space-between" gap={4} wrap="wrap" mb={4}>
+                                      <Anchor href={entry.url} target="_blank" size="xs" fw={600}>{entry.title}</Anchor>
+                                      {entry.published_at && <Text size="xs" c="dimmed">{Date.toLocaleDateString(entry.published_at, "en-US")}</Text>}
+                                    </Group>
+                                    <Text size="xs" c="dimmed" style={{ whiteSpace: "pre-line" }}>
+                                      {(entry.lines ?? []).length === 0 ? "(no release notes)" : "• " + entry.lines.join("\n• ")}
+                                    </Text>
+                                  </Paper>
+                                ))}
                               </ScrollArea.Autosize>
                             </Stack>
                           )}
@@ -533,7 +487,11 @@ mod tests {
                 && !tpl.contains("Apps:")
         );
         assert!(!tpl.contains("<Collapsible"));
+        assert!(!tpl.contains("<SimpleGrid"));
         assert!(!tpl.contains(r#"trigger="manual""#));
+        assert!(tpl.contains("keepMounted={false}"));
+        assert!(tpl.contains("transitionDuration={0}"));
+        assert!(!tpl.contains("(entry.lines ?? []).map"));
         assert!(tpl.len() <= 50_000);
 
         let cb_re = Regex::new(r"\(([A-Za-z_][A-Za-z0-9_]*)(?:,\s*[A-Za-z_][A-Za-z0-9_]*)?\)\s*=>")
