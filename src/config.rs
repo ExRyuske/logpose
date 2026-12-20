@@ -25,6 +25,10 @@ pub struct Config {
     pub github_token: Option<String>,
     pub gitlab_token: Option<String>,
     pub community_scripts_url: String,
+    pub homarr_url: Option<String>,
+    pub homarr_api_key: Option<String>,
+    pub homarr_widget_id: Option<String>,
+    pub homarr_auto_sync: bool,
     pub include_ids: Vec<String>,
     pub exclude_ids: Vec<String>,
     pub apps: BTreeMap<String, AppOverride>,
@@ -45,6 +49,10 @@ impl Default for Config {
             github_token: None,
             gitlab_token: None,
             community_scripts_url: DEFAULT_COMMUNITY_SCRIPTS_URL.into(),
+            homarr_url: None,
+            homarr_api_key: None,
+            homarr_widget_id: None,
+            homarr_auto_sync: true,
             include_ids: Vec::new(),
             exclude_ids: Vec::new(),
             apps: BTreeMap::new(),
@@ -90,6 +98,24 @@ impl Config {
         env_or_opt(&self.gitlab_token, "GITLAB_TOKEN")
     }
 
+    pub fn homarr_url(&self) -> Option<String> {
+        env_or_opt(&self.homarr_url, "HOMARR_URL")
+            .map(|u| u.trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+    }
+
+    pub fn homarr_api_key(&self) -> Option<String> {
+        env_or_opt(&self.homarr_api_key, "HOMARR_API_KEY")
+    }
+
+    pub fn homarr_widget_id(&self) -> Option<String> {
+        env_or_opt(&self.homarr_widget_id, "HOMARR_WIDGET_ID")
+    }
+
+    pub fn homarr_sync_configured(&self) -> bool {
+        self.homarr_url().is_some() && self.homarr_api_key().is_some()
+    }
+
     pub fn self_repo(&self) -> String {
         let cfg = self.self_repo.trim();
         if !cfg.is_empty() && cfg != DEFAULT_SELF_REPO {
@@ -128,6 +154,10 @@ check_interval_minutes = 60
 community_scripts_url = "{DEFAULT_COMMUNITY_SCRIPTS_URL}"
 # github_token = "" # optional, improves GitHub changelog limits (or GITHUB_TOKEN env)
 # gitlab_token = "" # optional (or GITLAB_TOKEN env)
+homarr_auto_sync = true
+# homarr_url = "http://homarr.local:7575" # optional, enables auto-sync of the Homarr widget (or HOMARR_URL env)
+# homarr_api_key = "" # optional admin Homarr API key (or HOMARR_API_KEY env)
+# homarr_widget_id = "" # optional if multiple LogPose widgets exist (or HOMARR_WIDGET_ID env)
 include_ids = []
 exclude_ids = []
 
@@ -250,6 +280,15 @@ impl SelfUpdateState {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct HomarrSyncState {
+    pub widget_id: Option<String>,
+    pub synced_version: Option<String>,
+    pub last_synced_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct State {
     pub apps: BTreeMap<String, App>,
     pub changelogs: BTreeMap<String, Changelog>,
@@ -257,6 +296,7 @@ pub struct State {
     pub last_auto_update: Option<DateTime<Utc>>,
     pub self_update: SelfUpdateState,
     pub self_changelog: Option<Changelog>,
+    pub homarr_sync: HomarrSyncState,
 }
 
 impl State {

@@ -32,6 +32,10 @@ If Proxmox Firewall is enabled on the host, allow inbound TCP `8080` from your H
 2. In Homarr go to **Management → Custom Widgets** and import `logpose.json`.
 3. Set the source URL with `/api/v1` (e.g. `http://<host>:8080/api/v1` — without it widget requests return `404`) and the `auth_token` from `/etc/logpose/config.toml` (Bearer auth).
 
+**Keeping the widget definition updated:**
+- **Automatic sync:** set `homarr_url` and an admin `homarr_api_key` (or `HOMARR_URL` / `HOMARR_API_KEY` env; optional `homarr_widget_id` / `HOMARR_WIDGET_ID` if multiple LogPose widgets exist) in `/etc/logpose/config.toml`. With `homarr_auto_sync = true` (default), LogPose pushes updated templates to Homarr via tRPC (`customWidget.list` / `customWidget.update`) after upgrades without overwriting your source URL or Bearer token. You can also trigger it from **Control → Homarr widget → Update widget** or `logpose homarr --sync`.
+- **In-widget export:** open **Control → Homarr widget → Export JSON**, click **Copy**, open **Homarr Custom Widgets**, and press `Ctrl+V` to import.
+
 ## CLI
 
 ```sh
@@ -42,7 +46,7 @@ logpose changelog <id> [--refresh]
 logpose update <id>
 logpose update --all
 logpose self-update [--check] [--force] [--no-restart] [--json]
-logpose homarr [--base-url URL] [--no-auth] [--out FILE]
+logpose homarr [--base-url URL] [--no-auth] [--out FILE] [--sync] [--homarr-url URL] [--homarr-api-key KEY] [--widget-id ID]
 ```
 
 ## API (`/api/v1`)
@@ -53,7 +57,7 @@ logpose homarr [--base-url URL] [--no-auth] [--out FILE]
 - `GET /apps?filter=all|updates|auto_update`, `PATCH /apps/{id}`, `GET /apps/{id}/changelog`, `GET /apps/{id}/log`
 - `POST /apps/check`, `POST /apps/{id}/update`, `POST /apps/update-all?auto_only=true` (`202` by default, synchronous with `?wait=true`)
 - `GET /self`, `POST /self/check`, `POST /self/update` (`?wait=true`, `?force=true`), `GET /self/changelog`, `GET /self/log`
-- `GET /integrations/homarr/widget.json`
+- `GET /integrations/homarr/widget.json`, `GET /integrations/homarr/export`, `POST /integrations/homarr/sync`
 
 ## Development & License
 

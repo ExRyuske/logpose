@@ -83,6 +83,7 @@ async fn status(State(engine): State<Arc<Engine>>) -> Response {
     let (summary, _, last_check) = engine.list_apps(None).await;
     let last_auto_update = engine.state.read().await.last_auto_update;
     let self_update = engine.self_status().await;
+    let homarr_widget = engine.homarr_widget_status().await;
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "provider": engine.provider.name(),
@@ -91,9 +92,11 @@ async fn status(State(engine): State<Arc<Engine>>) -> Response {
         "last_auto_update": last_auto_update,
         "summary": summary,
         "self_update": self_update,
+        "homarr_widget": homarr_widget,
         "settings": {
             "auto_update": cfg.auto_update,
             "self_auto_update": cfg.self_auto_update,
+            "homarr_auto_sync": cfg.homarr_auto_sync,
             "check_interval_minutes": cfg.check_interval_minutes
         },
     }))
@@ -283,6 +286,25 @@ mod tests {
             .route(&sha_route, get(move || {
                 let text = sha.clone();
                 async move { text }
+            }))
+            .route("/homarr/api/trpc/customWidget.list", get(|headers: axum::http::HeaderMap| async move {
+                if headers.get("ApiKey").and_then(|v| v.to_str().ok()) != Some("admin.token") {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "error": { "json": { "message": "UNAUTHORIZED" } } })));
+                }
+                (StatusCode::OK, Json(json!({
+                    "result": { "data": { "json": [
+                        { "id": "w-99", "name": "LogPose", "migrationRequired": false, "sources": [{ "name": "LogPose" }] }
+                    ] } }
+                })))
+            }))
+            .route("/homarr/api/trpc/customWidget.update", post(|headers: axum::http::HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                if headers.get("ApiKey").and_then(|v| v.to_str().ok()) != Some("admin.token") {
+                    return (StatusCode::UNAUTHORIZED, Json(json!({ "error": { "json": { "message": "UNAUTHORIZED" } } })));
+                }
+                let id = body["json"]["id"].as_str().unwrap_or("unknown");
+                (StatusCode::OK, Json(json!({
+                    "result": { "data": { "json": { "id": id, "managementPath": format!("/manage/custom-widgets/edit/{id}") } } }
+                })))
             }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -305,6 +327,8 @@ mod tests {
             auth_token: Some("secret".into()),
             state_file: dir.path().join("state.json"),
             community_scripts_url: format!("{up}/cs"),
+            homarr_url: Some(format!("{up}/homarr")),
+            homarr_api_key: Some("admin.token".into()),
             ..Default::default()
         };
         cfg.save_atomic(&cfg_path).unwrap();
@@ -449,14 +473,61 @@ mod tests {
             .oneshot(req(
                 Method::PATCH,
                 "/api/v1/settings",
-                r#"{"check_interval_minutes":"120","auto_update":true,"self_auto_update":true}"#,
+                r#"{"check_interval_minutes":"120","auto_update":true,"self_auto_update":true,"homarr_auto_sync":false}"#,
             ))
             .await
             .unwrap();
         let settings_body = body_json(r).await;
         assert_eq!(settings_body["check_interval_minutes"].as_u64(), Some(120));
         assert_eq!(settings_body["self_auto_update"].as_bool(), Some(true));
-        assert!(Config::load_or_default(&cfg_path).unwrap().self_auto_update);
+        assert_eq!(settings_body["homarr_auto_sync"].as_bool(), Some(false));
+        let reloaded = Config::load_or_default(&cfg_path).unwrap();
+        assert!(reloaded.self_auto_update);
+        assert!(!reloaded.homarr_auto_sync);
+
+        let r = app
+            .clone()
+            .oneshot(req(Method::GET, "/api/v1/integrations/homarr/export", ""))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let export_body = body_json(r).await;
+        assert_eq!(
+            export_body["version"].as_str(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(export_body["filename"].as_str(), Some("logpose.json"));
+        let parsed_export: serde_json::Value =
+            serde_json::from_str(export_body["json"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            parsed_export["$schema"].as_str(),
+            Some("homarr-custom-widget-v2")
+        );
+
+        let r = app
+            .clone()
+            .oneshot(req(Method::POST, "/api/v1/integrations/homarr/sync", ""))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let sync_body = body_json(r).await;
+        assert_eq!(sync_body["ok"].as_bool(), Some(true));
+        assert_eq!(sync_body["widget_id"].as_str(), Some("w-99"));
+
+        let r = app
+            .clone()
+            .oneshot(req(Method::GET, "/api/v1/status", ""))
+            .await
+            .unwrap();
+        let st_after = body_json(r).await;
+        assert_eq!(
+            st_after["homarr_widget"]["synced_version"].as_str(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            st_after["homarr_widget"]["widget_id"].as_str(),
+            Some("w-99")
+        );
 
         let r = app
             .clone()

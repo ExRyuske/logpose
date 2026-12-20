@@ -61,6 +61,7 @@ pub struct AppPatch {
 pub struct SettingsPatch {
     pub auto_update: Option<bool>,
     pub self_auto_update: Option<bool>,
+    pub homarr_auto_sync: Option<bool>,
     #[serde(default, deserialize_with = "de_opt_u64")]
     pub check_interval_minutes: Option<u64>,
 }
@@ -69,6 +70,7 @@ pub struct SettingsPatch {
 pub struct SettingsView {
     pub auto_update: bool,
     pub self_auto_update: bool,
+    pub homarr_auto_sync: bool,
     pub check_interval_minutes: u64,
 }
 
@@ -813,6 +815,88 @@ impl Engine {
         Ok(())
     }
 
+    pub async fn homarr_widget_status(&self) -> serde_json::Value {
+        let cfg = self.config.read().await;
+        let st = self.state.read().await.homarr_sync.clone();
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "configured": cfg.homarr_sync_configured(),
+            "auto_sync": cfg.homarr_auto_sync,
+            "widget_id": st.widget_id.or_else(|| cfg.homarr_widget_id()),
+            "synced_version": st.synced_version,
+            "last_synced_at": st.last_synced_at,
+            "last_error": st.last_error,
+        })
+    }
+
+    pub async fn sync_homarr_widget(
+        &self,
+    ) -> Result<crate::integrations::homarr::SyncOutcome, ApiError> {
+        let (homarr_url, api_key, cfg_widget_id, base_url, use_bearer, state_file) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.homarr_url(),
+                cfg.homarr_api_key(),
+                cfg.homarr_widget_id(),
+                cfg.homarr_base_url(None),
+                cfg.auth_token().is_some(),
+                cfg.state_file.clone(),
+            )
+        };
+        let (Some(homarr_url), Some(api_key)) = (homarr_url, api_key) else {
+            return Err(ApiError::bad_request(
+                "homarr_url and homarr_api_key must be configured",
+            ));
+        };
+
+        let manifest = crate::integrations::homarr::build_widget(&base_url, use_bearer);
+        let cached_id = self.state.read().await.homarr_sync.widget_id.clone();
+        let preferred_id = cfg_widget_id.as_deref().or(cached_id.as_deref());
+
+        let mut res = crate::integrations::homarr::sync_widget_to_homarr(
+            &self.community.forge.http,
+            &homarr_url,
+            &api_key,
+            preferred_id,
+            &manifest,
+        )
+        .await;
+
+        if cfg_widget_id.is_none() && cached_id.is_some() {
+            if let Err(err) = &res {
+                let msg = err.to_string();
+                if msg.contains("404") || msg.contains("NOT_FOUND") {
+                    res = crate::integrations::homarr::sync_widget_to_homarr(
+                        &self.community.forge.http,
+                        &homarr_url,
+                        &api_key,
+                        None,
+                        &manifest,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        match res {
+            Ok(outcome) => {
+                let mut st = self.state.write().await;
+                st.homarr_sync.widget_id = Some(outcome.widget_id.clone());
+                st.homarr_sync.synced_version = Some(outcome.version.clone());
+                st.homarr_sync.last_synced_at = Some(outcome.synced_at);
+                st.homarr_sync.last_error = None;
+                st.save_atomic(&state_file).map_err(ApiError::internal)?;
+                Ok(outcome)
+            }
+            Err(err) => {
+                let mut st = self.state.write().await;
+                st.homarr_sync.last_error = Some(err.to_string());
+                let _ = st.save_atomic(&state_file);
+                Err(ApiError::internal(err))
+            }
+        }
+    }
+
     pub async fn patch_settings(&self, patch: SettingsPatch) -> Result<SettingsView, ApiError> {
         let mut cfg = self.config.write().await;
         if let Some(v) = patch.auto_update {
@@ -820,6 +904,9 @@ impl Engine {
         }
         if let Some(v) = patch.self_auto_update {
             cfg.self_auto_update = v;
+        }
+        if let Some(v) = patch.homarr_auto_sync {
+            cfg.homarr_auto_sync = v;
         }
         if let Some(m) = patch.check_interval_minutes {
             if m == 0 || m > 10_080 {
@@ -834,6 +921,7 @@ impl Engine {
         Ok(SettingsView {
             auto_update: cfg.auto_update,
             self_auto_update: cfg.self_auto_update,
+            homarr_auto_sync: cfg.homarr_auto_sync,
             check_interval_minutes: cfg.check_interval_minutes,
         })
     }
@@ -841,6 +929,26 @@ impl Engine {
     pub fn start_scheduler(self: Arc<Self>) {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let should_sync = {
+                let cfg = self.config.read().await;
+                let st = self.state.read().await;
+                cfg.homarr_auto_sync
+                    && cfg.homarr_sync_configured()
+                    && st.homarr_sync.synced_version.as_deref() != Some(env!("CARGO_PKG_VERSION"))
+            };
+            if should_sync {
+                match self.sync_homarr_widget().await {
+                    Ok(outcome) => tracing::info!(
+                        widget_id = %outcome.widget_id,
+                        version = %outcome.version,
+                        "synced Homarr custom widget"
+                    ),
+                    Err(err) => tracing::warn!(
+                        error = %err.1,
+                        "failed to auto-sync Homarr custom widget"
+                    ),
+                }
+            }
             loop {
                 let (interval, auto, self_auto) = {
                     let c = self.config.read().await;

@@ -32,6 +32,10 @@ wget -qO- https://raw.githubusercontent.com/ExRyuske/logpose/main/install.sh | s
 2. В Homarr перейдите в **Management → Custom Widgets** и импортируйте `logpose.json`.
 3. Укажите URL источника с `/api/v1` (например, `http://<host>:8080/api/v1` — без него запросы виджета вернут `404`) и `auth_token` из `/etc/logpose/config.toml` (тип авторизации Bearer).
 
+**Обновление определения виджета:**
+- **Автосинхронизация:** укажите `homarr_url` и админский `homarr_api_key` (или переменные `HOMARR_URL` / `HOMARR_API_KEY`; при нескольких виджетах LogPose также `homarr_widget_id` / `HOMARR_WIDGET_ID`) в `/etc/logpose/config.toml`. При `homarr_auto_sync = true` (по умолчанию) LogPose сам обновляет шаблон в Homarr через tRPC (`customWidget.list` / `customWidget.update`) после релиза, не затирая ваш URL источника и Bearer-токен. Вручную: **Control → Homarr widget → Update widget** или `logpose homarr --sync`.
+- **Экспорт прямо из виджета:** откройте **Control → Homarr widget → Export JSON**, нажмите **Copy**, перейдите в **Homarr Custom Widgets** и вставьте (`Ctrl+V`).
+
 ## CLI
 
 ```sh
@@ -42,7 +46,7 @@ logpose changelog <id> [--refresh]
 logpose update <id>
 logpose update --all
 logpose self-update [--check] [--force] [--no-restart] [--json]
-logpose homarr [--base-url URL] [--no-auth] [--out FILE]
+logpose homarr [--base-url URL] [--no-auth] [--out FILE] [--sync] [--homarr-url URL] [--homarr-api-key KEY] [--widget-id ID]
 ```
 
 ## API (`/api/v1`)
@@ -53,7 +57,7 @@ logpose homarr [--base-url URL] [--no-auth] [--out FILE]
 - `GET /apps?filter=all|updates|auto_update`, `PATCH /apps/{id}`, `GET /apps/{id}/changelog`, `GET /apps/{id}/log`
 - `POST /apps/check`, `POST /apps/{id}/update`, `POST /apps/update-all?auto_only=true` (по умолчанию `202`, с `?wait=true` — синхронно)
 - `GET /self`, `POST /self/check`, `POST /self/update` (`?wait=true`, `?force=true`), `GET /self/changelog`, `GET /self/log`
-- `GET /integrations/homarr/widget.json`
+- `GET /integrations/homarr/widget.json`, `GET /integrations/homarr/export`, `POST /integrations/homarr/sync`
 
 ## Разработка и лицензия
 

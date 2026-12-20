@@ -90,7 +90,7 @@ enum Cmd {
         #[arg(long)]
         provider: Option<String>,
     },
-    /// Export unified Homarr v2 Custom Widget JSON manifest
+    /// Export or sync unified Homarr v2 Custom Widget JSON manifest
     Homarr {
         #[arg(long)]
         base_url: Option<String>,
@@ -98,6 +98,14 @@ enum Cmd {
         no_auth: bool,
         #[arg(long)]
         out: Option<PathBuf>,
+        #[arg(long)]
+        sync: bool,
+        #[arg(long, env = "HOMARR_URL")]
+        homarr_url: Option<String>,
+        #[arg(long, env = "HOMARR_API_KEY")]
+        homarr_api_key: Option<String>,
+        #[arg(long, env = "HOMARR_WIDGET_ID")]
+        widget_id: Option<String>,
         #[arg(
             short,
             long,
@@ -244,26 +252,72 @@ async fn main() -> Result<()> {
             base_url,
             no_auth,
             out,
+            sync,
+            homarr_url,
+            homarr_api_key,
+            widget_id,
             config,
         } => {
             let cfg = Config::load_or_default(&config)?;
             let url = cfg.homarr_base_url(base_url.as_deref());
             let bearer = !no_auth && cfg.auth_token().is_some();
             let val = build_widget(&url, bearer);
-            let json = serde_json::to_string_pretty(&val)?;
-            if let Some(target) = out {
-                let path = if target.is_dir() {
-                    target.join("logpose.json")
-                } else {
-                    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    target
-                };
-                std::fs::write(&path, json)?;
-                println!("Wrote {}", path.display());
+            if sync {
+                let target_url = homarr_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| cfg.homarr_url())
+                    .ok_or_else(|| anyhow::anyhow!("set --homarr-url or homarr_url in config"))?;
+                let api_key = homarr_api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| cfg.homarr_api_key())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("set --homarr-api-key or homarr_api_key in config")
+                    })?;
+                let wid = widget_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| cfg.homarr_widget_id());
+                let http = reqwest::Client::builder()
+                    .user_agent("logpose")
+                    .timeout(std::time::Duration::from_secs(15))
+                    .build()?;
+                let outcome = crate::integrations::homarr::sync_widget_to_homarr(
+                    &http,
+                    &target_url,
+                    &api_key,
+                    wid.as_deref(),
+                    &val,
+                )
+                .await?;
+                println!(
+                    "Synced Homarr widget {} to v{} ({})",
+                    outcome.widget_id, outcome.version, outcome.management_path
+                );
             } else {
-                println!("{json}");
+                let json = serde_json::to_string_pretty(&val)?;
+                if let Some(target) = out {
+                    let path = if target.is_dir() {
+                        target.join("logpose.json")
+                    } else {
+                        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
+                        {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        target
+                    };
+                    std::fs::write(&path, json)?;
+                    println!("Wrote {}", path.display());
+                } else {
+                    println!("{json}");
+                }
             }
         }
         Cmd::SelfUpdate {
