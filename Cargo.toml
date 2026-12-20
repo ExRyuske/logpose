@@ -1,6 +1,6 @@
 [package]
 name = "logpose"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "Lightweight standalone Community Scripts updater and Homarr v2 integration"
 repository = "https://github.com/ExRyuske/logpose"
