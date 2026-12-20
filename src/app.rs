@@ -1,7 +1,8 @@
 use crate::community::CommunityScripts;
-use crate::config::{App, Config, State, UpdateStatus};
+use crate::config::{App, Config, SelfUpdateState, State, UpdateStatus};
 use crate::forge::Changelog;
 use crate::providers::RuntimeProvider;
+use crate::self_update::{self, RestartMode, SelfUpdateTarget};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -59,6 +60,7 @@ pub struct AppPatch {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct SettingsPatch {
     pub auto_update: Option<bool>,
+    pub self_auto_update: Option<bool>,
     #[serde(default, deserialize_with = "de_opt_u64")]
     pub check_interval_minutes: Option<u64>,
 }
@@ -66,7 +68,27 @@ pub struct SettingsPatch {
 #[derive(Debug, Clone, Serialize)]
 pub struct SettingsView {
     pub auto_update: bool,
+    pub self_auto_update: bool,
     pub check_interval_minutes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SelfStatusView {
+    #[serde(flatten)]
+    pub state: SelfUpdateState,
+    pub auto_update: bool,
+}
+
+struct SelfUpdateGuard {
+    updating: Arc<AtomicBool>,
+    live_log: Arc<std::sync::RwLock<Option<String>>>,
+}
+
+impl Drop for SelfUpdateGuard {
+    fn drop(&mut self) {
+        self.updating.store(false, Ordering::SeqCst);
+        *self.live_log.write().unwrap() = None;
+    }
 }
 
 pub struct Engine {
@@ -75,9 +97,12 @@ pub struct Engine {
     pub provider: Arc<dyn RuntimeProvider>,
     pub community: CommunityScripts,
     pub state: RwLock<State>,
+    self_target: SelfUpdateTarget,
     updating: Mutex<HashSet<String>>,
     checking: AtomicBool,
+    self_updating: Arc<AtomicBool>,
     live_logs: Arc<std::sync::RwLock<HashMap<String, String>>>,
+    self_live_log: Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl Engine {
@@ -87,21 +112,52 @@ impl Engine {
         provider: Arc<dyn RuntimeProvider>,
         community: CommunityScripts,
     ) -> anyhow::Result<Arc<Self>> {
-        let state = State::load(&config.state_file)?;
+        Self::new_with_target(
+            config_path,
+            config,
+            provider,
+            community,
+            SelfUpdateTarget::system(),
+        )
+    }
+
+    pub fn new_with_target(
+        config_path: PathBuf,
+        config: Config,
+        provider: Arc<dyn RuntimeProvider>,
+        community: CommunityScripts,
+        self_target: SelfUpdateTarget,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mut state = State::load(&config.state_file)?;
+        state
+            .self_update
+            .reconcile_version(&self_target.current_version, &config.self_repo());
+        if state.self_changelog.as_ref().is_some_and(|c| {
+            c.from_version.as_deref() != Some(self_target.current_version.as_str())
+        }) {
+            state.self_changelog = None;
+        }
         Ok(Arc::new(Self {
             config_path,
             config: RwLock::new(config),
             provider,
             community,
             state: RwLock::new(state),
+            self_target,
             updating: Mutex::new(HashSet::new()),
             checking: AtomicBool::new(false),
+            self_updating: Arc::new(AtomicBool::new(false)),
             live_logs: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            self_live_log: Arc::new(std::sync::RwLock::new(None)),
         }))
     }
 
     pub fn is_checking(&self) -> bool {
         self.checking.load(Ordering::SeqCst)
+    }
+
+    pub fn is_self_updating(&self) -> bool {
+        self.self_updating.load(Ordering::SeqCst)
     }
 
     pub async fn summary(apps: &[App]) -> Summary {
@@ -198,9 +254,19 @@ impl Engine {
             next.insert(wl.id, app);
         }
 
+        let prev_self = self.state.read().await.self_update.clone();
+        let self_next = self_update::check_latest(
+            &self.community.forge,
+            &cfg.self_repo(),
+            &self.self_target.current_version,
+            &prev_self,
+        )
+        .await;
+
         let list: Vec<App> = next.values().cloned().collect();
         let mut st = self.state.write().await;
         st.apps = next;
+        st.self_update = self_next;
         st.last_check = Some(Utc::now());
         st.save_atomic(&cfg.state_file)
             .map_err(ApiError::internal)?;
@@ -221,6 +287,9 @@ impl Engine {
     }
 
     pub async fn update_one(&self, id: &str) -> Result<App, ApiError> {
+        if self.is_self_updating() {
+            return Err(ApiError::conflict("logpose self-update in progress"));
+        }
         let app = self
             .state
             .read()
@@ -381,6 +450,14 @@ impl Engine {
                 Err(err) => tracing::warn!(id = %id, error = %err.1, "batch update failed for app"),
             }
         }
+        if auto_only {
+            let self_auto = self.config.read().await.self_auto_update;
+            if self_auto && self.should_auto_self_update().await {
+                if let Err(err) = self.run_self_update(false, RestartMode::Delayed).await {
+                    tracing::warn!(error = %err.1, "auto self-update failed");
+                }
+            }
+        }
         Ok(updated)
     }
 
@@ -482,10 +559,267 @@ impl Engine {
         Ok(out)
     }
 
+    pub async fn self_status(&self) -> SelfStatusView {
+        let auto_update = self.config.read().await.self_auto_update;
+        let mut state = self.state.read().await.self_update.clone();
+        state.updating = self.is_self_updating() || state.updating;
+        SelfStatusView { state, auto_update }
+    }
+
+    pub async fn check_self(&self) -> Result<SelfStatusView, ApiError> {
+        let (repo, state_file, auto_update) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.self_repo(),
+                cfg.state_file.clone(),
+                cfg.self_auto_update,
+            )
+        };
+        let prev = self.state.read().await.self_update.clone();
+        let next = self_update::check_latest(
+            &self.community.forge,
+            &repo,
+            &self.self_target.current_version,
+            &prev,
+        )
+        .await;
+        let mut st = self.state.write().await;
+        st.self_update = next;
+        st.save_atomic(&state_file).map_err(ApiError::internal)?;
+        let mut out = st.self_update.clone();
+        out.updating = self.is_self_updating();
+        Ok(SelfStatusView {
+            state: out,
+            auto_update,
+        })
+    }
+
+    pub async fn self_changelog(&self, refresh: bool) -> Result<Changelog, ApiError> {
+        let (repo, state_file) = {
+            let cfg = self.config.read().await;
+            (cfg.self_repo(), cfg.state_file.clone())
+        };
+        let current = self.self_target.current_version.clone();
+        let latest = self.state.read().await.self_update.latest_version.clone();
+
+        if !refresh {
+            let st = self.state.read().await;
+            if let Some(c) = &st.self_changelog {
+                let fresh = (Utc::now() - c.fetched_at).num_seconds() < 3600;
+                if fresh
+                    && c.from_version.as_deref() == Some(current.as_str())
+                    && c.to_version == latest
+                {
+                    return Ok(c.clone());
+                }
+            }
+        }
+
+        let spec = self_update::self_forge_ref(&repo);
+        let report = self
+            .community
+            .forge
+            .changelog("self", "logpose", &spec, Some(&current), latest.as_deref())
+            .await
+            .map_err(ApiError::internal)?;
+
+        let mut st = self.state.write().await;
+        st.self_changelog = Some(report.clone());
+        st.save_atomic(&state_file).map_err(ApiError::internal)?;
+        Ok(report)
+    }
+
+    pub async fn self_log(&self) -> serde_json::Value {
+        let st = self.state.read().await.self_update.clone();
+        let updating = self.is_self_updating() || st.updating;
+        let log = if updating {
+            self.self_live_log
+                .read()
+                .unwrap()
+                .clone()
+                .or(st.last_log)
+                .unwrap_or_default()
+        } else {
+            st.last_log.unwrap_or_default()
+        };
+        json!({
+            "updating": updating,
+            "status": st.status,
+            "log": log,
+        })
+    }
+
+    pub async fn should_auto_self_update(&self) -> bool {
+        if self.is_self_updating() {
+            return false;
+        }
+        let st = self.state.read().await;
+        st.self_update.status == UpdateStatus::UpdateAvailable
+            && st.self_update.latest_version.is_some()
+            && st.self_update.pending_restart_version != st.self_update.latest_version
+    }
+
+    async fn acquire_self_update_guard(&self) -> Result<SelfUpdateGuard, ApiError> {
+        let updating_apps = self.updating.lock().await;
+        if !updating_apps.is_empty() {
+            return Err(ApiError::conflict(
+                "cannot self-update while app updates are running",
+            ));
+        }
+        if self
+            .self_updating
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(ApiError::conflict(
+                "logpose self-update already in progress",
+            ));
+        }
+        let start_msg = format!(
+            "[{}] Starting LogPose self-update...\n",
+            Utc::now().to_rfc3339()
+        );
+        *self.self_live_log.write().unwrap() = Some(start_msg.clone());
+        {
+            let mut st = self.state.write().await;
+            st.self_update.updating = true;
+            st.self_update.last_log = Some(start_msg);
+        }
+        Ok(SelfUpdateGuard {
+            updating: self.self_updating.clone(),
+            live_log: self.self_live_log.clone(),
+        })
+    }
+
+    async fn run_self_update_with_guard(
+        &self,
+        guard: SelfUpdateGuard,
+        force: bool,
+        restart_mode: RestartMode,
+    ) -> Result<SelfStatusView, ApiError> {
+        let (repo, state_file, auto_update) = {
+            let cfg = self.config.read().await;
+            (
+                cfg.self_repo(),
+                cfg.state_file.clone(),
+                cfg.self_auto_update,
+            )
+        };
+        let live_ref = self.self_live_log.clone();
+        let on_log: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |text| {
+            *live_ref.write().unwrap() = Some(text);
+        });
+
+        let outcome = self_update::perform_update(
+            &self.community.forge,
+            &repo,
+            &self.self_target,
+            force,
+            restart_mode,
+            on_log,
+        )
+        .await;
+
+        match outcome {
+            Ok(outcome) => {
+                let mut st = self.state.write().await;
+                st.self_update.last_log = Some(outcome.log);
+                st.self_update.latest_version = Some(outcome.target_version.clone());
+                st.self_update.latest_tag = Some(outcome.target_tag.clone());
+                st.self_update.release_url = Some(outcome.release_url.clone());
+                st.self_update.updating = false;
+                if outcome.updated {
+                    st.self_update.last_updated_at = Some(Utc::now());
+                    st.self_update.pending_restart_version = Some(outcome.target_version.clone());
+                    st.self_update.detail = Some(
+                        if outcome.service_active && restart_mode != RestartMode::None {
+                            format!("Installed {} — restarting...", outcome.target_version)
+                        } else {
+                            format!("Installed {} — restart required", outcome.target_version)
+                        },
+                    );
+                    st.self_changelog = None;
+                } else {
+                    st.self_update.status = UpdateStatus::UpToDate;
+                    st.self_update.detail =
+                        Some(format!("Up to date ({})", self.self_target.current_version));
+                    st.self_update.compare_url = None;
+                }
+                st.save_atomic(&state_file).map_err(ApiError::internal)?;
+                let out_state = st.self_update.clone();
+                drop(st);
+                drop(guard);
+                if outcome.updated
+                    && outcome.service_active
+                    && restart_mode == RestartMode::Delayed
+                    && self.self_target.allow_restart
+                {
+                    self_update::spawn_delayed_restart(
+                        self.self_target.service_name.clone(),
+                        outcome.unit_updated,
+                    );
+                }
+                Ok(SelfStatusView {
+                    state: out_state,
+                    auto_update,
+                })
+            }
+            Err(err) => {
+                let partial = self.self_live_log.read().unwrap().clone();
+                let log_text = match partial {
+                    Some(mut p) => {
+                        if !p.ends_with('\n') {
+                            p.push('\n');
+                        }
+                        p.push_str(&format!("ERROR: {err}\n"));
+                        p
+                    }
+                    None => format!("ERROR: {err}\n"),
+                };
+                let mut st = self.state.write().await;
+                st.self_update.updating = false;
+                st.self_update.status = UpdateStatus::Error;
+                st.self_update.detail = Some(err.to_string());
+                st.self_update.last_log = Some(log_text);
+                let _ = st.save_atomic(&state_file);
+                drop(st);
+                drop(guard);
+                Err(ApiError::internal(err))
+            }
+        }
+    }
+
+    pub async fn run_self_update(
+        &self,
+        force: bool,
+        restart_mode: RestartMode,
+    ) -> Result<SelfStatusView, ApiError> {
+        let guard = self.acquire_self_update_guard().await?;
+        self.run_self_update_with_guard(guard, force, restart_mode)
+            .await
+    }
+
+    pub async fn spawn_self_update(self: &Arc<Self>, force: bool) -> Result<(), ApiError> {
+        let guard = self.acquire_self_update_guard().await?;
+        let me = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = me
+                .run_self_update_with_guard(guard, force, RestartMode::Delayed)
+                .await
+            {
+                tracing::warn!(error = %err.1, "background self-update failed");
+            }
+        });
+        Ok(())
+    }
+
     pub async fn patch_settings(&self, patch: SettingsPatch) -> Result<SettingsView, ApiError> {
         let mut cfg = self.config.write().await;
         if let Some(v) = patch.auto_update {
             cfg.auto_update = v;
+        }
+        if let Some(v) = patch.self_auto_update {
+            cfg.self_auto_update = v;
         }
         if let Some(m) = patch.check_interval_minutes {
             if m == 0 || m > 10_080 {
@@ -499,6 +833,7 @@ impl Engine {
             .map_err(ApiError::internal)?;
         Ok(SettingsView {
             auto_update: cfg.auto_update,
+            self_auto_update: cfg.self_auto_update,
             check_interval_minutes: cfg.check_interval_minutes,
         })
     }
@@ -507,9 +842,9 @@ impl Engine {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             loop {
-                let (interval, auto) = {
+                let (interval, auto, self_auto) = {
                     let c = self.config.read().await;
-                    (c.check_interval_minutes, c.auto_update)
+                    (c.check_interval_minutes, c.auto_update, c.self_auto_update)
                 };
                 let due = self
                     .state
@@ -519,13 +854,11 @@ impl Engine {
                     .is_none_or(|t| (Utc::now() - t).num_seconds() >= (interval as i64) * 60);
                 if due && !self.is_checking() {
                     if let Ok(apps) = self.check_all().await {
-                        if auto
-                            && apps.iter().any(|a| {
-                                !a.ignored
-                                    && a.auto_update
-                                    && a.status == UpdateStatus::UpdateAvailable
-                            })
-                        {
+                        let has_app_updates = apps.iter().any(|a| {
+                            !a.ignored && a.auto_update && a.status == UpdateStatus::UpdateAvailable
+                        });
+                        let has_self_update = self_auto && self.should_auto_self_update().await;
+                        if auto && (has_app_updates || has_self_update) {
                             let _ = self.update_all(true).await;
                         }
                     }

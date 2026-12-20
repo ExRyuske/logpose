@@ -5,6 +5,7 @@ mod config;
 mod forge;
 mod integrations;
 mod providers;
+mod self_update;
 
 use crate::app::Engine;
 use crate::community::CommunityScripts;
@@ -12,6 +13,7 @@ use crate::config::Config;
 use crate::forge::ForgeClient;
 use crate::integrations::homarr::build_widget;
 use crate::providers::build_provider;
+use crate::self_update::RestartMode;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
@@ -96,6 +98,24 @@ enum Cmd {
         no_auth: bool,
         #[arg(long)]
         out: Option<PathBuf>,
+        #[arg(
+            short,
+            long,
+            default_value = "/etc/logpose/config.toml",
+            env = "LOGPOSE_CONFIG"
+        )]
+        config: PathBuf,
+    },
+    /// Check for or install LogPose self-updates from GitHub Releases
+    SelfUpdate {
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        no_restart: bool,
         #[arg(
             short,
             long,
@@ -244,6 +264,63 @@ async fn main() -> Result<()> {
                 println!("Wrote {}", path.display());
             } else {
                 println!("{json}");
+            }
+        }
+        Cmd::SelfUpdate {
+            check,
+            force,
+            json,
+            no_restart,
+            config,
+        } => {
+            let engine = init_engine(&config, None)?;
+            if check {
+                let st = engine
+                    .check_self()
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.1))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    match st.state.latest_version.as_deref() {
+                        Some(latest) => println!(
+                            "LogPose v{} -> v{} ({})",
+                            st.state.current_version, latest, st.state.status
+                        ),
+                        None => println!(
+                            "LogPose v{} ({})",
+                            st.state.current_version, st.state.status
+                        ),
+                    }
+                    if let Some(url) = st.state.release_url {
+                        println!("Release: {url}");
+                    }
+                    if let Some(detail) = st.state.detail {
+                        println!("{detail}");
+                    }
+                }
+            } else {
+                let mode = if no_restart {
+                    RestartMode::None
+                } else {
+                    RestartMode::Immediate
+                };
+                let st = engine
+                    .run_self_update(force, mode)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(e.1))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "LogPose v{} ({})",
+                        st.state.current_version,
+                        st.state.detail.as_deref().unwrap_or("done")
+                    );
+                    if let Some(log) = st.state.last_log {
+                        print!("{log}");
+                    }
+                }
             }
         }
         Cmd::Init { out, force } => {

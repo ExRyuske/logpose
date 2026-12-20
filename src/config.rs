@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 pub const DEFAULT_COMMUNITY_SCRIPTS_URL: &str =
     "https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main";
+pub const DEFAULT_SELF_REPO: &str = "ExRyuske/logpose";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,6 +19,8 @@ pub struct Config {
     pub provider: String,
     pub state_file: PathBuf,
     pub auto_update: bool,
+    pub self_auto_update: bool,
+    pub self_repo: String,
     pub check_interval_minutes: u64,
     pub github_token: Option<String>,
     pub gitlab_token: Option<String>,
@@ -36,6 +39,8 @@ impl Default for Config {
             provider: "proxmox".into(),
             state_file: PathBuf::from("/var/lib/logpose/state.json"),
             auto_update: false,
+            self_auto_update: false,
+            self_repo: DEFAULT_SELF_REPO.into(),
             check_interval_minutes: 60,
             github_token: None,
             gitlab_token: None,
@@ -85,6 +90,18 @@ impl Config {
         env_or_opt(&self.gitlab_token, "GITLAB_TOKEN")
     }
 
+    pub fn self_repo(&self) -> String {
+        let cfg = self.self_repo.trim();
+        if !cfg.is_empty() && cfg != DEFAULT_SELF_REPO {
+            return cfg.to_string();
+        }
+        std::env::var("LOGPOSE_REPO")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_SELF_REPO.to_string())
+    }
+
     pub fn homarr_base_url(&self, override_url: Option<&str>) -> String {
         let raw = override_url
             .unwrap_or(&self.public_url)
@@ -105,6 +122,8 @@ auth_token = "{token}"
 provider = "proxmox" # "proxmox" or "mock"
 state_file = "/var/lib/logpose/state.json"
 auto_update = false
+self_auto_update = false
+# self_repo = "{DEFAULT_SELF_REPO}" # optional override (or LOGPOSE_REPO env)
 check_interval_minutes = 60
 community_scripts_url = "{DEFAULT_COMMUNITY_SCRIPTS_URL}"
 # github_token = "" # optional, improves GitHub changelog limits (or GITHUB_TOKEN env)
@@ -169,12 +188,75 @@ pub struct App {
     pub last_log: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SelfUpdateState {
+    pub repo: String,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub latest_tag: Option<String>,
+    pub status: UpdateStatus,
+    pub detail: Option<String>,
+    pub release_url: Option<String>,
+    pub compare_url: Option<String>,
+    pub updating: bool,
+    pub pending_restart_version: Option<String>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub last_updated_at: Option<DateTime<Utc>>,
+    pub last_log: Option<String>,
+}
+
+impl Default for SelfUpdateState {
+    fn default() -> Self {
+        Self {
+            repo: DEFAULT_SELF_REPO.into(),
+            current_version: env!("CARGO_PKG_VERSION").into(),
+            latest_version: None,
+            latest_tag: None,
+            status: UpdateStatus::Unknown,
+            detail: None,
+            release_url: None,
+            compare_url: None,
+            updating: false,
+            pending_restart_version: None,
+            last_checked_at: None,
+            last_updated_at: None,
+            last_log: None,
+        }
+    }
+}
+
+impl SelfUpdateState {
+    pub fn reconcile_version(&mut self, current: &str, repo: &str) {
+        self.updating = false;
+        self.repo = repo.to_string();
+        self.current_version = current.to_string();
+        if self.pending_restart_version.as_deref() == Some(current) {
+            self.pending_restart_version = None;
+        }
+        if let Some(latest) = self.latest_version.as_deref() {
+            if !crate::self_update::is_newer_version(current, latest) {
+                self.status = UpdateStatus::UpToDate;
+                self.compare_url = None;
+                self.detail = Some(if current == latest {
+                    format!("Up to date ({current})")
+                } else {
+                    format!("Up to date ({current}; latest release {latest})")
+                });
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct State {
     pub apps: BTreeMap<String, App>,
     pub changelogs: BTreeMap<String, Changelog>,
     pub last_check: Option<DateTime<Utc>>,
     pub last_auto_update: Option<DateTime<Utc>>,
+    pub self_update: SelfUpdateState,
+    pub self_changelog: Option<Changelog>,
 }
 
 impl State {
@@ -189,6 +271,7 @@ impl State {
         for app in state.apps.values_mut() {
             app.updating = false;
         }
+        state.self_update.updating = false;
         Ok(state)
     }
 
@@ -243,5 +326,22 @@ mod tests {
         let st = State::default();
         st.save_atomic(&st_path).unwrap();
         assert!(State::load(&st_path).unwrap().apps.is_empty());
+    }
+
+    #[test]
+    fn legacy_state_loads_with_default_self_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let st_path = dir.path().join("state.json");
+        std::fs::write(
+            &st_path,
+            r#"{"apps":{},"changelogs":{},"last_check":null,"last_auto_update":null}"#,
+        )
+        .unwrap();
+        let st = State::load(&st_path).unwrap();
+        assert!(st.apps.is_empty());
+        assert_eq!(st.self_update.repo, DEFAULT_SELF_REPO);
+        assert_eq!(st.self_update.status, UpdateStatus::Unknown);
+        assert!(!st.self_update.updating);
+        assert!(st.self_changelog.is_none());
     }
 }

@@ -22,7 +22,7 @@ wget -qO- https://raw.githubusercontent.com/ExRyuske/logpose/main/install.sh | s
 ## Как это работает
 
 - **Поиск без тегов:** `[apps.<id>]` в `config.toml` → `/usr/bin/update` внутри контейнера (включая старый `git.community-scripts.org`) → fallback по `description`.
-- **Автообновление:** по умолчанию `auto_update` выключен; включается в Homarr или в `/etc/logpose/config.toml`.
+- **Автообновление:** по умолчанию `auto_update` (общий планировщик) и `self_auto_update` (сам LogPose) выключены; включаются в Homarr или в `/etc/logpose/config.toml`.
 - **Проверки и changelog:** читает `ct/<slug>.sh`, для GitHub проверяет последнюю версию без траты API-квоты (через редирект `/releases/latest`); для полного changelog лучше задать `github_token` (или `GITHUB_TOKEN`).
 - **Модульность:** `RuntimeProvider` в [src/providers/](src/providers/) (`proxmox`, `mock`) и `Integration` в [src/integrations/](src/integrations/) (`homarr`).
 
@@ -41,6 +41,7 @@ logpose check [--provider proxmox|mock] [--json]
 logpose changelog <id> [--refresh]
 logpose update <id>
 logpose update --all
+logpose self-update [--check] [--force] [--no-restart] [--json]
 logpose homarr [--base-url URL] [--no-auth] [--out FILE]
 ```
 
@@ -51,6 +52,7 @@ logpose homarr [--base-url URL] [--no-auth] [--out FILE]
 - `GET /status`, `PATCH /settings`
 - `GET /apps?filter=all|updates|auto_update`, `PATCH /apps/{id}`, `GET /apps/{id}/changelog`, `GET /apps/{id}/log`
 - `POST /apps/check`, `POST /apps/{id}/update`, `POST /apps/update-all?auto_only=true` (по умолчанию `202`, с `?wait=true` — синхронно)
+- `GET /self`, `POST /self/check`, `POST /self/update` (`?wait=true`, `?force=true`), `GET /self/changelog`, `GET /self/log`
 - `GET /integrations/homarr/widget.json`
 
 ## Разработка и лицензия

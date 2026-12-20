@@ -319,6 +319,62 @@ impl ForgeClient {
         })
     }
 
+    pub async fn download_github_release_asset(
+        &self,
+        repo: &str,
+        tag: &str,
+        asset_name: &str,
+    ) -> Result<Vec<u8>> {
+        let web_url = format!(
+            "{}/{repo}/releases/download/{tag}/{asset_name}",
+            self.ep.github_web
+        );
+        let primary_resp = self
+            .http
+            .get(&web_url)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await?;
+        let primary_status = primary_resp.status();
+        if primary_status.is_success() {
+            return Ok(primary_resp.bytes().await?.to_vec());
+        }
+
+        if let Some(tok) = &self.github_token {
+            let api_url = format!("{}/repos/{repo}/releases/tags/{tag}", self.ep.github_api);
+            let rel_resp = self
+                .http
+                .get(&api_url)
+                .header(ACCEPT, "application/vnd.github+json")
+                .header(AUTHORIZATION, format!("Bearer {tok}"))
+                .send()
+                .await?;
+            if rel_resp.status().is_success() {
+                let rel: GhReleaseAssets = rel_resp.json().await?;
+                if let Some(asset) = rel.assets.into_iter().find(|a| a.name == asset_name) {
+                    let asset_resp = self
+                        .http
+                        .get(&asset.url)
+                        .header(ACCEPT, "application/octet-stream")
+                        .header(AUTHORIZATION, format!("Bearer {tok}"))
+                        .timeout(Duration::from_secs(120))
+                        .send()
+                        .await?;
+                    if asset_resp.status().is_success() {
+                        return Ok(asset_resp.bytes().await?.to_vec());
+                    }
+                    bail!(
+                        "failed to download {asset_name} from {repo}@{tag}: HTTP {} (API fallback HTTP {})",
+                        primary_status,
+                        asset_resp.status()
+                    );
+                }
+            }
+        }
+
+        bail!("failed to download {asset_name} from {repo}@{tag}: HTTP {primary_status}");
+    }
+
     async fn github_latest_release(&self, spec: &ForgeRef) -> Result<LatestInfo> {
         let has_prefix = spec.tag_prefix.as_deref().is_some_and(|p| !p.is_empty());
 
@@ -530,6 +586,18 @@ struct RawRelease {
     body: String,
     url: String,
     published_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+struct GhReleaseAssets {
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    url: String,
 }
 
 #[derive(Deserialize)]

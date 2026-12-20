@@ -22,7 +22,7 @@ If Proxmox Firewall is enabled on the host, allow inbound TCP `8080` from your H
 ## How it works
 
 - **Tag-free discovery:** `[apps.<id>]` in `config.toml` → `/usr/bin/update` inside the container (including legacy `git.community-scripts.org`) → `description` fallback.
-- **Auto-update:** `auto_update` is off by default; enable it in Homarr or in `/etc/logpose/config.toml`.
+- **Auto-update:** `auto_update` (global scheduler) and `self_auto_update` (LogPose itself) are off by default; enable them in Homarr or in `/etc/logpose/config.toml`.
 - **Checks and changelog:** reads `ct/<slug>.sh`; for GitHub it checks the latest version without spending API quota (via the `/releases/latest` redirect). Set `github_token` (or `GITHUB_TOKEN`) for full inline changelogs.
 - **Modular design:** `RuntimeProvider` in [src/providers/](src/providers/) (`proxmox`, `mock`) and `Integration` in [src/integrations/](src/integrations/) (`homarr`).
 
@@ -41,6 +41,7 @@ logpose check [--provider proxmox|mock] [--json]
 logpose changelog <id> [--refresh]
 logpose update <id>
 logpose update --all
+logpose self-update [--check] [--force] [--no-restart] [--json]
 logpose homarr [--base-url URL] [--no-auth] [--out FILE]
 ```
 
@@ -51,6 +52,7 @@ logpose homarr [--base-url URL] [--no-auth] [--out FILE]
 - `GET /status`, `PATCH /settings`
 - `GET /apps?filter=all|updates|auto_update`, `PATCH /apps/{id}`, `GET /apps/{id}/changelog`, `GET /apps/{id}/log`
 - `POST /apps/check`, `POST /apps/{id}/update`, `POST /apps/update-all?auto_only=true` (`202` by default, synchronous with `?wait=true`)
+- `GET /self`, `POST /self/check`, `POST /self/update` (`?wait=true`, `?force=true`), `GET /self/changelog`, `GET /self/log`
 - `GET /integrations/homarr/widget.json`
 
 ## Development & License
